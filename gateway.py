@@ -89,6 +89,10 @@ class Handler(BaseHTTPRequestHandler):
     def handle_api(self):
         path=urlsplit(self.path).path.strip('/')
         method=self.command
+        if method=='GET' and re.fullmatch(r'pilot/(?:[A-Za-z0-9_-]+\.(?:png|mp4))',path):
+            file=(ROOT/'public'/path).resolve()
+            if file.is_file() and ROOT/'public' in file.parents: return self.send(200,file.read_bytes(),'video/mp4' if file.suffix=='.mp4' else 'image/png')
+            raise KeyError
         if method=='GET' and path in ('','skill','tools.json'):
             file,mime={'':('index.html','text/html; charset=utf-8'),'skill':('skills/novel-video/SKILL.md','text/plain; charset=utf-8'),'tools.json':('tools.json','application/json')}[path]
             return self.send(200,(ROOT/file).read_bytes(),mime)
