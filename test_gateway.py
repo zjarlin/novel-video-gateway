@@ -27,6 +27,18 @@ class WorkflowTest(unittest.TestCase):
             with g.db() as c: c.execute("update jobs set state='running'")
             g.init(); self.assertEqual(g.status(b)['jobs'][0]['state'],'queued')
 
+    def test_direction_validation(self):
+        self.assertEqual(g.direction([' a ','b','c','d'])[0],'a')
+        for bad in (['a'], ['a','b','c',''], ['a','b','c',7]):
+            with self.assertRaises(ValueError): g.direction(bad)
+        self.assertIsNone(g.direction(None))
+
+    def test_prompt_overrides_chinese_scene(self):
+        shots=w.storyboard('老者说道：“灾星现世。”（众人惊惧）',{})
+        shots[0]['prompt']='wide shot, snowy courtyard, old scholar, night'
+        self.assertTrue(w.frame_prompt(shots[0]).startswith('wide shot'))
+        self.assertNotIn('灾星', w.frame_prompt({**shots[1],'prompt':''}))
+
     def test_partial_cache(self):
         wav = tiny_wav()
         with tempfile.TemporaryDirectory() as tmp, patch.object(w,'local_frame',return_value=b'frame') as images, patch.object(w,'request',side_effect=[wav,RuntimeError('offline')]), patch.object(w,'ff',side_effect=lambda *args:Path(args[-1]).write_bytes(b'video')),patch.dict('os.environ',{'TTS_BASE':'test'}):
@@ -44,3 +56,8 @@ class WorkflowTest(unittest.TestCase):
         shots=w.storyboard('乔子目说道：“此怪名为如是。”（全场寂静）',{})
         self.assertTrue(all('乔子目' in s['narration'] or '如是' in s['narration'] or '寂静' in s['narration'] for s in shots))
         self.assertTrue(all(s['narration'].strip() for s in shots))
+
+    def test_chapters_keep_every_heading(self):
+        text='序章 灾星现\n大雪。\n第一章 离城\n雪停。\n番外 旧事\n多年后。'
+        parts=w.chapters(text)
+        self.assertEqual([p[0] for p in parts],['序章 灾星现','第一章 离城','番外 旧事'])

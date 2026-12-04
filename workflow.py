@@ -18,7 +18,7 @@ def digest(x):
 
 def chapters(text):
     text = text.replace('\r\n', '\n').strip('\ufeff \n')
-    headings = list(re.finditer(r'(?m)^\s*((?:第[零〇一二三四五六七八九十百千万两\d]+[章回节卷]|序章|卷首语|楔子|尾声|番外|Chapter\s+\d+)\s*[^\n]{0,60})$', text, re.I))
+    headings = list(re.finditer(r'(?m)^\s*((?:第[零〇一二三四五六七八九十百千万两\d]+[章回节卷]|序章|终章|卷首语|楔子|引子|前言|后记|尾声|番外|Chapter\s+\d+)\s*[^\n]{0,60})$', text, re.I))
     parts = []
     pos, title = 0, '开篇'
     for h in headings:
@@ -32,12 +32,23 @@ def chapters(text):
     return parts
 
 
+META = re.compile(r'(求收藏|求订阅|求推荐|求月票|打赏|本章未完|点击下一页|新书开篇|新书上传|'
+                   r'感谢.{0,12}(打赏|支持)|作者的话|更新说明|PS[:：]|ps[:：]|请多多支持|'
+                   r'起点中文网|纵横中文网|创世中文网|QQ阅读|手机用户请|全文阅读)')
+NAME_VERB = re.compile(r'([\u4e00-\u9fff]{2,3})(?:低声说|低声问道|回答道|回答|问道|问说|说道|笑道|喊道|答道|叹道|喝道|叫道)')
+
+
+def usable(sentence):
+    text = sentence.strip().strip('（）()').strip()
+    return bool(text) and bool(re.search(r'[\u4e00-\u9fff]', text)) and not META.search(text)
+
+
 def storyboard(body, cast):
-    # 只取含中文的最短完整句，避免把括号、符号和空句送进配音
-    sentences = [s.strip() for s in re.findall(r'[^。！？!?\n]+[。！？!?]?[”」』]?', body) if re.search(r'[\u4e00-\u9fff]', s)]
+    # 只取含中文的完整句，剔除作者的话、求票、站点广告等元信息，避免污染配音与画面
+    sentences = [t for s in re.findall(r'[^。！？!?\n]+[。！？!?]?[”」』]?', body) if usable(s) for t in [s.strip()]]
     if not sentences:
         raise ValueError('章节无正文')
-    names = re.findall(r'([\u4e00-\u9fff]{2,3})(?:低声说|回答道|问道|说道|答道)', body)
+    names = NAME_VERB.findall(body)
     people = {**{n:{} for n in names}, **cast}
     shots = []
     for i in range(4):
@@ -45,11 +56,38 @@ def storyboard(body, cast):
         scene = sentences[j][:180]
         roles = [n for n,p in people.items() if any(a in scene for a in [n,*p.get('aliases',[])])]
         speaker = next((n for n in roles if re.search(re.escape(n)+r'.{0,4}(?:问|答|说|道)[：:，,]?\s*[“「]', scene)), None)
-        spoken = re.sub(r'[（）()「」『』“”"「」]', '', scene)[:60].strip() or '画面渐暗。'
+        spoken = re.sub(r'[（）()「」『』“”"“”]', '', scene).strip(' ，,、;；:：')[:60].strip() or '画面渐暗。'
         shots.append(dict(scene=scene, narration=spoken, cast=roles,
                           appearance=[people[n].get('appearance','') for n in roles],
                           voice=people.get(speaker,{}).get('voice','narrator')))
     return shots
+
+
+NOT_NAME = set('''然后 随后 对着 看着 笑着 说着 此时 如今 忽然 突然 立刻 马上 缓缓 慢慢 轻轻 淡淡
+冷冷 静静 默默 微微 匆匆 连忙 急忙 赶紧 当下 顿时 随即 继而 接着 于是 所以 但是 可是 不过 而且 同时 一同 一起 各自
+并且 因为 如果 虽然 即便 只要 只有 刚刚 刚才 现在 以前 之后 之前 心中 心里 眼中 脸上 声音 语气
+目光 神色 表情 闻言 随即 当下 不由 不由 只得 只好 竟然 居然 果然 依然 仍旧 依旧 仍然 始终 一直
+哈哈大笑 哈哈 一声 一边 一头 一脸 一身 一时 一天 双手 众人 众人 所有人 大家 自己 对方 对方'''.split())
+NAME_BAD = set('的地得着了过吗呢吧啊呀哦嗯哈么这那么很挺太更最又还也都在有没不')
+NAME_PREFIX = tuple('便后对只才也又就正却都还并而且但然则因所被把让给跟和与及之其此该那这向从朝冲为以于至冷忙见')
+NAME_SUFFIX = ('开口','轻声','低声','沉声','大声','小声','一声','冷声','缓缓','慢慢','淡淡','笑着','冷','忙','见',
+               '说着','看着','的话','语气','声音','神色','表情','目光','脸上','眼中','心中','心里')
+
+
+def is_name(word):
+    if word in NOT_NAME or len(word) < 2: return False
+    if any(ch in NAME_BAD for ch in word): return False
+    if word.startswith(NAME_PREFIX) or word.endswith(NAME_SUFFIX): return False
+    return True
+
+
+def suggest_cast(text, limit=12):
+    # 只统计有明确说话动作、且不像副词/虚词的名字，避免把「然后说道」当成人物
+    counts = {}
+    for name in NAME_VERB.findall(text):
+        if is_name(name): counts[name] = counts.get(name, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [{'name': n, 'mentions': c} for n, c in ranked[:limit]]
 
 
 def request(url, payload=None, key=''):
@@ -61,8 +99,17 @@ def request(url, payload=None, key=''):
         return r.read()
 
 
+SHOT_SIZES = ('wide establishing shot', 'medium shot', 'close-up', 'low angle medium shot')
+
+
 def frame_prompt(shot):
-    return shot['scene']+'。人物设定：'+'；'.join(shot['appearance'])
+    if shot.get('prompt'):
+        return shot['prompt']
+    # 没有英文提示时不要塞中文原文：SDXL 会把中文当成噪声，退化成抽象水墨。
+    roles = ', '.join(a for a in shot['appearance'] if a)
+    size = SHOT_SIZES[int(digest(shot['scene'])[:8], 16) % len(SHOT_SIZES)]
+    base = size + ', cinematic still, ancient Chinese period setting, natural window light, film grain'
+    return base + (', ' + roles if roles else '')
 
 
 def sheet(shots):
@@ -75,13 +122,19 @@ def sheet(shots):
     return base64.b64decode(data['data'][0]['b64_json'],validate=True)
 
 
+LOCAL_STYLE = ('masterpiece, best quality, very aesthetic, cinematic lighting, detailed background, '
+               'chinese clothes, hanfu, ancient china, ')
+LOCAL_NEGATIVE = ('worst quality, low quality, lowres, blurry, jpeg artifacts, text, watermark, signature, '
+                  'username, modern clothing, extra digits, deformed, bad anatomy, abstract, ink splatter')
+
+
 def local_frame(shot):
     base,key = os.environ['COMFY_BASE'].rstrip('/'),os.environ['COMFY_KEY']
     def node(kind, **inputs): return dict(class_type=kind,inputs=inputs)
     wf={'1':node('DiffusersLoader',model_path=os.environ['COMFY_MODEL']),
         '2':node('CLIPSetLastLayer',clip=['1',1],stop_at_clip_layer=-2),
-        '3':node('CLIPTextEncode',clip=['2',0],text='cinematic chinese ink painting, '+frame_prompt(shot)),
-        '4':node('CLIPTextEncode',clip=['2',0],text='text, watermark, signature, modern clothing'),
+        '3':node('CLIPTextEncode',clip=['2',0],text=LOCAL_STYLE+frame_prompt(shot)),
+        '4':node('CLIPTextEncode',clip=['2',0],text=LOCAL_NEGATIVE),
         '5':node('EmptyLatentImage',width=832,height=1216,batch_size=1),
         '6':node('KSampler',model=['1',0],positive=['3',0],negative=['4',0],latent_image=['5',0],seed=int(digest(shot)[:8],16),steps=26,cfg=6,sampler_name='euler_ancestral',scheduler='normal',denoise=1),
         '7':node('VAEDecode',samples=['6',0],vae=['1',2]),'8':node('SaveImage',images=['7',0],filename_prefix='novel-gateway')}

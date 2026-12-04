@@ -7,11 +7,11 @@ import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 from urllib.error import HTTPError
 import shutil
 
-from workflow import chapters, digest, episode, storyboard
+from workflow import suggest_cast, chapters, digest, episode, storyboard
 
 ROOT=Path(__file__).resolve().parent
 DATA=Path(os.environ.get('NOVEL_DATA','./state')).resolve()
@@ -46,7 +46,19 @@ def checkcast(cast):
         if not n or not isinstance(p,dict) or any(not isinstance(p.get(k,''),str) for k in ('appearance','voice')) or not isinstance(p.get('aliases',[]),list) or not all(isinstance(a,str) and a for a in p.get('aliases',[])): raise ValueError('人物条目格式错误')
     return cast
 
-def enqueue(bid,num,provider):
+def direction(value, count=4):
+    if value is None: return None
+    if not isinstance(value,list) or len(value)!=count: raise ValueError('prompts 必须是 4 条')
+    out=[]
+    for item in value:
+        if not isinstance(item,str) or len(item)>1200: raise ValueError('prompt 格式错误')
+        clean=re.sub(r'(?i)(ignore (all|previous)|system prompt|assistant:|<\|)', '', item).strip()
+        if not clean: raise ValueError('prompt 不能为空')
+        out.append(clean)
+    return out
+
+
+def enqueue(bid,num,provider,prompts=None):
     if provider not in ('local','gpt'): raise ValueError('图片来源须为 local 或 gpt')
     with db() as c:
         book=c.execute('SELECT * FROM books WHERE id=?',(bid,)).fetchone()
@@ -54,6 +66,9 @@ def enqueue(bid,num,provider):
         parts=json.loads(book['chapters'])
         if not isinstance(num,int) or not 1<=num<=len(parts): raise ValueError('章节超出范围')
         shots=storyboard(parts[num-1][1],json.loads(book['cast']))
+        hints=direction(prompts)
+        if hints:
+            for shot,text in zip(shots,hints): shot['prompt']=text
         jid=digest([bid,num,provider,shots,os.getenv('IMAGE_MODEL') if provider=='gpt' else os.getenv('COMFY_MODEL')])[:24]
         c.execute("INSERT OR IGNORE INTO jobs VALUES(?,?,?,?,?,'queued',0,?,'queued','','')",(jid,bid,num,provider,json.dumps(shots,ensure_ascii=False),14 if provider=='gpt' else 13))
         c.execute("UPDATE jobs SET state='queued',error='' WHERE id=? AND state='failed'",(jid,))
@@ -110,14 +125,40 @@ class Handler(BaseHTTPRequestHandler):
         if path=='call' and method=='POST':
             name,args=data.get('name'),data.get('arguments',{})
             if not isinstance(args,dict): raise ValueError('invalid arguments')
-            if name=='novel_status': result=status(args['workspace'])
-            elif name=='novel_advance': result=enqueue(args['workspace'],args['episode'],args.get('provider','local'))
+            if name=='novel_shots':
+                with db() as c: book=c.execute('SELECT * FROM books WHERE id=?',(args['workspace'],)).fetchone()
+                if not book: raise KeyError
+                parts=json.loads(book['chapters']); num=args['episode']
+                if not isinstance(num,int) or not 1<=num<=len(parts): raise ValueError('章节超出范围')
+                result={'workspace':args['workspace'],'episode':num,'title':parts[num-1][0],
+                        'shots':[{'scene':x['scene'],'narration':x['narration'],'cast':x['cast']} for x in storyboard(parts[num-1][1],json.loads(book['cast']))]}
+            elif name=='novel_cast':
+                with db() as c: book=c.execute('SELECT * FROM books WHERE id=?',(args['workspace'],)).fetchone()
+                if not book: raise KeyError
+                result={'workspace':args['workspace'],'cast':json.loads(book['cast']),
+                        'candidates':suggest_cast(''.join(t for _,t in json.loads(book['chapters'])))}
+            elif name=='novel_status': result=status(args['workspace'])
+            elif name=='novel_advance': result=enqueue(args['workspace'],args['episode'],args.get('provider','local'),args.get('prompts'))
             else: raise ValueError('unknown tool')
         elif path=='workspaces' and method=='POST': result=ingest(data.get('title','小说'),data.get('text'),checkcast(data.get('cast',{})))
-        elif m:=re.fullmatch(r'workspaces/([0-9a-f]{24})(?:/(advance|cast))?',path):
+        elif m:=re.fullmatch(r'workspaces/([0-9a-f]{24})(?:/(advance|cast|shots))?',path):
             bid,action=m.groups()
             if not action and method=='GET': result=status(bid)
-            elif action=='advance' and method=='POST': result=enqueue(bid,data.get('episode',1),data.get('provider','local'))
+            elif action=='shots' and method=='GET':
+                num=int(parse_qs(urlsplit(self.path).query).get('episode',['1'])[0])
+                with db() as c: book=c.execute('SELECT * FROM books WHERE id=?',(bid,)).fetchone()
+                if not book: raise KeyError
+                parts=json.loads(book['chapters'])
+                if not 1<=num<=len(parts): raise ValueError('章节超出范围')
+                shots=storyboard(parts[num-1][1],json.loads(book['cast']))
+                result={'workspace':bid,'episode':num,'title':parts[num-1][0],
+                        'shots':[{'scene':x['scene'],'narration':x['narration'],'cast':x['cast']} for x in shots]}
+            elif action=='advance' and method=='POST': result=enqueue(bid,data.get('episode',1),data.get('provider','local'),data.get('prompts'))
+            elif action=='cast' and method=='GET':
+                with db() as c: book=c.execute('SELECT * FROM books WHERE id=?',(bid,)).fetchone()
+                if not book: raise KeyError
+                result={'workspace':bid,'cast':json.loads(book['cast']),
+                        'candidates':suggest_cast(''.join(t for _,t in json.loads(book['chapters'])))}
             elif action=='cast' and method=='POST':
                 cast=checkcast(data['cast'])
                 with db() as c:

@@ -1,11 +1,70 @@
 # Novel Video Gateway
 
-Self-hosted HTTP service for turning a UTF-8 novel into four-shot narrated episode previews. No text LLM is required. The deterministic planner samples four positions in each chapter; it is an extractive baseline, not a semantic screenplay writer. Character attribution is heuristic. Supply a cast dictionary for reliable aliases, appearance and configured GPT-SoVITS reference voices. Unattributed narration uses the narrator.
+Self-hosted HTTP service that turns a UTF-8 novel into four-shot narrated episode previews and keeps every
+episode resumable. No text LLM is required by the gateway itself: a free/cheap text model only has to write
+four English picture prompts and call one tool; queueing, caching, TTS, image generation and encoding are
+deterministic Python.
 
-Python 3.10+, ffmpeg with libx264, a GPT-SoVITS v1 synthesis endpoint, and either a ComfyUI DiffusersLoader pipeline or an OpenAI-compatible Images endpoint. Set `NOVEL_PORT`, `NOVEL_DATA`, `TTS_BASE`; for local images set `COMFY_BASE`, `COMFY_KEY`, `COMFY_MODEL`; for GPT set `IMAGE_BASE` (including `/v1`), `IMAGE_KEY`, `IMAGE_MODEL`. `VOICE_PROFILES` optionally maps voice names to provider reference parameters. Start `python3 gateway.py` (one process per data directory). It listens only on loopback. Place it behind an authenticated reverse proxy stripping the mount prefix. All authenticated users share one project space.
+The deterministic planner samples four positions in each chapter. It is an extractive baseline, not a
+semantic screenplay writer, and character attribution is heuristic. Supply a cast dictionary for reliable
+aliases, appearance and configured GPT-SoVITS reference voices. Unattributed narration uses the narrator.
 
-Upload via the page, or POST `workspaces` with `{ "title":"Book", "text":"..." }`. GET `workspaces/{id}` returns compact progress. POST `workspaces/{id}/advance` with `{ "episode":1, "provider":"local" }`. A single background worker persists the queue in SQLite; successful artifacts are atomically renamed and reused by input digest. Restart resumes running jobs. A crash after the provider accepts a request but before the local artifact commits can repeat that single request. Updated source text creates a new workspace; cast edits keep the workspace. Do not remove individual cache files while a job is active. Back up the entire data directory together.
+## Requirements
 
-GPT mode requests one 2×2 storyboard image per episode, crops four panels, synthesizes four narration clips and encodes the MP4. Preview quality depends on panel alignment and casting. Never silently falls back to another image model. Local mode requests four separate images. No paid-provider requests are needed to query progress.
+Python 3.10+, ffmpeg with libx264, a GPT-SoVITS v1 synthesis endpoint, and either a ComfyUI
+DiffusersLoader pipeline or an OpenAI-compatible Images endpoint.
 
-The page exposes the copyable skill and `tools.json`. Route function calls to POST `call` as `{ "name":"novel_status", "arguments":{"workspace":"…"} }`. Fetch `jobs/{id}/video` after completion.
+Environment: `NOVEL_PORT`, `NOVEL_DATA`, `TTS_BASE`; for local images `COMFY_BASE`, `COMFY_KEY`,
+`COMFY_MODEL`; for GPT images `IMAGE_BASE` (including `/v1`), `IMAGE_KEY`, `IMAGE_MODEL`.
+`VOICE_PROFILES` optionally maps voice names to provider reference parameters. Run
+`python3 gateway.py` (one process per data directory). It listens only on loopback; put it behind an
+authenticated reverse proxy that strips the mount prefix. All authenticated users share one project space.
+
+## HTTP API
+
+Upload via the page, or:
+
+```sh
+POST /workspaces                       {"title":"Book","text":"..."}
+GET  /workspaces/{id}                  # compact progress; never returns the novel text
+GET  /workspaces/{id}/shots?episode=1  # four scene/narration/cast summaries for prompt writing
+POST /workspaces/{id}/advance          {"episode":1,"provider":"local","prompts":["...","...","...","..."]}
+POST /workspaces/{id}/cast             {"cast":{"乔子目":{"aliases":[],"appearance":"...","voice":"narrator"}}}
+POST /call                             {"name":"novel_status","arguments":{"workspace":"..."}}
+POST /call                             {"name":"novel_shots","arguments":{"workspace":"...","episode":1}}
+GET  /jobs/{id}/video
+GET  /skill                            # copyable skill text
+GET  /tools.json                       # OpenAI tool-call schema
+GET  /pilot                            # rendered comparison gallery
+```
+
+`provider` is `local` (ComfyUI/NoobAI) or `gpt` (OpenAI-compatible images, explicit opt-in and billable).
+`prompts` is optional but strongly recommended for `local`: exactly four English strings, one per shot.
+Without them the local path has no usable English scene description and falls back to a generic
+period-drama composition; Chinese scene text is deliberately never fed to SDXL because it degrades into
+abstract ink splatter. With prompts, the text model only needs the workspace id and four short strings —
+never the novel body, so tool calls stay cheap. GPT mode works without prompts, but prompts also improve
+storyboard panel control.
+
+A single background worker persists the queue in SQLite (`state=queued/running/complete/failed`,
+`done/total/stage`). Every artifact is named by the digest of its inputs and atomically renamed from
+`.partial`, so a failed or restarted episode reuses completed images/audio/segments. Restart resets
+`running` to `queued`. Repeated `advance` calls with identical inputs are idempotent. Changing source text
+creates a new workspace; cast or prompt changes keep the workspace and produce new cache variants (old
+variants are kept on disk). A crash after the provider accepts a request but before the local artifact
+commits can repeat that single request. Do not delete individual cache files while a job is active; back up
+the whole data directory together.
+
+Local mode requests four separate images, then concatenates four narrated 512x768 segments. GPT mode
+requests one 2×2 storyboard image per episode, crops four panels, synthesizes four narration clips and
+encodes the MP4. GPT mode never silently falls back to another image model. Querying progress never
+triggers a paid request.
+
+## Skill / tool calling
+
+The page shows the skill text with a copy button; `GET /skill` and `GET /tools.json` expose the same
+content. Route function calls to `POST /call` as
+`{"name":"novel_advance","arguments":{"workspace":"…","episode":1,"provider":"local","prompts":[…]}}`,
+then poll `GET /workspaces/{id}` from the client. The model should not loop on status; let the client poll
+and only call the gateway again on failure or for the next episode. Fetch `GET /jobs/{id}/video` after
+completion.
