@@ -6,7 +6,7 @@ description: 通过小说视频网关推进单集、恢复中断任务或查询�
 
 客户端读取 GET tools.json 注册四个 function tools（novel_status、novel_cast、novel_shots、novel_advance）；收到 tool call 后，将 {name, arguments} 作为 JSON POST 到 call，arguments 是对象，不是 JSON 字符串。鉴权由客户端保管，不在提示词里传密码。复制提示词本身不会给模型新增联网权限。
 
-先 novel_status；仅对用户指定的一集调用 novel_advance(workspace, episode, provider)。默认 local，只有明确要求 GPT 生图才传 gpt。不主动展开其他集。成功排队后返回 job ID，由客户端轮询进度，别让模型循环消耗 token。失败时报告 stage 和 error，不自动重试计费请求。修复后再次 advance 复用成功的步骤。完成后返回 jobs/{job}/video。
+先 novel_status；仅对用户指定的一集调用 novel_advance(workspace, episode, provider)。默认 local，只有明确要求 GPT 生图才传 gpt。不主动展开其他集。成功排队后返回 job ID，由客户端轮询进度，别让模型循环消耗 token。失败时报告 stage 和 error，不自动重试计费请求。修复后再次 advance 复用成功的步骤。完成后返回 jobs/{job}/video。该地址是服务端缓存：成片默认只留 7 天（NOVEL_KEEP_DAYS），过期后同一集需要重新 advance。客户端拿到成片后必须自行保存，不要把它当长期存储。
 
 本地生图不认中文场景。先调用 novel_shots(workspace, episode) 拿到该集四段 scene 摘要（不是全书），再替这一集写四条英文画面提示，随 advance 的 prompts 数组提交：每条约 40-90 词，写清镜头景别、主体、动作、环境、光线、时代服装，保持同一人物外观一致，不要写画框、字幕或水印。不要把整章原文塞进提示词。提供 prompts 后才推荐 local；未提供时 local 只是通用构图兜底。
 

@@ -57,6 +57,63 @@ class WorkflowTest(unittest.TestCase):
         self.assertTrue(all('乔子目' in s['narration'] or '如是' in s['narration'] or '寂静' in s['narration'] for s in shots))
         self.assertTrue(all(s['narration'].strip() for s in shots))
 
+    def test_sweep_keeps_final_and_drops_intermediates(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(g,'DATA',Path(tmp)):
+            g.init()
+            bid=g.ingest('t','第一章 雪\n风起。雪落。天晴。日出。',{})['workspace']
+            j=g.enqueue(bid,1,'local')
+            folder=Path(tmp)/bid/'1'/'local'; folder.mkdir(parents=True)
+            for name in ('frame1-a.png','voice1-a.wav','shot1-a.mp4','concat.txt'):
+                (folder/name).write_bytes(b'x'*10)
+            mp4=folder/'episode-a.mp4'; mp4.write_bytes(b'z'*10)
+            with g.db() as c: c.execute("update jobs set state='complete',file=? where id=?",(str(mp4),j['job']))
+            r=g.sweep(keep_days=7,keep_variants=1)
+            self.assertEqual(r['expired_jobs'],0)
+            self.assertTrue(mp4.exists())
+            self.assertEqual([p.name for p in folder.iterdir()],['episode-a.mp4'])
+
+    def test_sweep_keeps_failed_job_intermediates(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(g,'DATA',Path(tmp)):
+            g.init()
+            bid=g.ingest('t','第一章 雪\n风起。雪落。天晴。日出。',{})['workspace']
+            j=g.enqueue(bid,1,'local')
+            folder=Path(tmp)/bid/'1'/'local'; folder.mkdir(parents=True)
+            (folder/'frame1-a.png').write_bytes(b'x'*10)
+            with g.db() as c: c.execute("update jobs set state='failed' where id=?",(j['job'],))
+            g.sweep(keep_days=7)
+            self.assertTrue((folder/'frame1-a.png').exists())
+
+    def test_sweep_keeps_one_variant_and_expires_old(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(g,'DATA',Path(tmp)):
+            g.init()
+            bid=g.ingest('t','第一章 雪\n风起。雪落。天晴。日出。',{})['workspace']
+            a=g.enqueue(bid,1,'local',None,'a'); b=g.enqueue(bid,1,'local',None,'b')
+            folder=Path(tmp)/bid/'1'/'local'; folder.mkdir(parents=True)
+            import os as _os, time as _t
+            for n,j in enumerate((a,b)):
+                mp4=folder/f'episode-{n}.mp4'; mp4.write_bytes(b'z'*10)
+                ts=_t.time()-(3600 if n==0 else 0); _os.utime(mp4,(ts,ts))
+                with g.db() as c: c.execute("update jobs set state='complete',file=? where id=?",(str(mp4),j['job']))
+            g.sweep(keep_days=7,keep_variants=1)
+            self.assertEqual([p.name for p in folder.iterdir()],['episode-1.mp4'])
+
+    def test_sweep_expires_old_episode(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(g,'DATA',Path(tmp)):
+            g.init()
+            bid=g.ingest('t','第一章 雪\n风起。雪落。天晴。日出。',{})['workspace']
+            j=g.enqueue(bid,1,'local')
+            folder=Path(tmp)/bid/'1'/'local'; folder.mkdir(parents=True)
+            png=folder/'frame1-a.png'; png.write_bytes(b'x'*10)
+            mp4=folder/'episode-a.mp4'; mp4.write_bytes(b'z'*10)
+            old=1_600_000_000
+            import os as _os; _os.utime(mp4,(old,old))
+            with g.db() as c: c.execute("update jobs set state='complete',file=? where id=?",(str(mp4),j['job']))
+            r=g.sweep(keep_days=1,keep_variants=1)
+            self.assertEqual(r['expired_jobs'],1)
+            self.assertFalse(mp4.exists()); self.assertFalse(png.exists())
+            with g.db() as c:
+                self.assertEqual(c.execute('select file from jobs where id=?',(j['job'],)).fetchone()[0],'')
+
     def test_chapters_keep_every_heading(self):
         text='序章 灾星现\n大雪。\n第一章 离城\n雪停。\n番外 旧事\n多年后。'
         parts=w.chapters(text)

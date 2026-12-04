@@ -79,11 +79,16 @@ def enqueue(bid,num,provider,prompts=None,variant=''):
     return {'job':jid,'workspace':bid}
 
 def worker():
+    sweep_at=0.0
     while True:
         with db() as c:
             j=c.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY rowid LIMIT 1").fetchone()
             if j: c.execute("UPDATE jobs SET state='running' WHERE id=?",(j['id'],))
         if not j:
+            if time.time()>=sweep_at+3600:
+                try: sweep()
+                except Exception: pass
+                sweep_at=time.time()
             time.sleep(.5); continue
         def report(done,total,stage):
             with db() as c: c.execute('UPDATE jobs SET done=?,total=?,stage=? WHERE id=?',(done,total,stage,j['id']))
@@ -93,6 +98,75 @@ def worker():
         except Exception as e:
             reason=f'upstream HTTP {e.code}' if isinstance(e,HTTPError) else str(e)[:220]
             with db() as c: c.execute("UPDATE jobs SET state='failed',error=? WHERE id=?",(reason,j['id']))
+
+def sweep(keep_days=None, keep_variants=None):
+    """成片只是服务端缓存，客户端下载后自行保存。清理规则：
+    1) 完成的 job 不需要中间产物，同一目录里除要保留的成片外全部删除；
+    2) 同一 (书, 集, 来源) 只保留最新 keep_variants 个成片变体，其余删除；
+    3) 成片超过 keep_days 天后删除，并清空 jobs.file，接口改为 404；
+    4) queued/running/failed 的 job 目录一律不动，它们靠中间产物续跑。"""
+    keep_days=float(os.getenv('NOVEL_KEEP_DAYS','7') if keep_days is None else keep_days)
+    keep_variants=max(1,int(os.getenv('NOVEL_KEEP_VARIANTS','1') if keep_variants is None else keep_variants))
+    now=time.time(); removed=0; freed=0
+    def drop(path):
+        nonlocal removed, freed
+        try:
+            size=path.stat().st_size; path.unlink(); removed+=1; freed+=size
+        except OSError: pass
+
+    with db() as c:
+        rows=[dict(r) for r in c.execute(
+            "SELECT id,book,num,provider,state,file FROM jobs ORDER BY rowid DESC")]
+    groups={}
+    for r in rows:
+        if r['state']=='complete' and r['file']: groups.setdefault((r['book'],r['num'],r['provider']),[]).append(r)
+
+    keep=set(); expired=[]
+    for (book,num,prov),jobs in groups.items():
+        for idx,r in enumerate(jobs):
+            final=Path(r['file'])
+            if idx>=keep_variants or not final.is_file():
+                expired.append(r['id']); continue
+            if now-final.stat().st_mtime>keep_days*86400:
+                expired.append(r['id']); continue
+            keep.add(final.as_posix())
+
+    if expired:
+        with db() as c:
+            for jid in expired: c.execute("UPDATE jobs SET file='' WHERE id=?",(jid,))
+
+    # 同一集目录里只留 keep 的成片 + 未完成 job 的全部产物
+    busy={}
+    for r in rows:
+        if r['state'] in ('queued','running','failed'):
+            busy.setdefault((r['book'],r['num'],r['provider']),True)
+    for (book,num,prov) in list(groups)+list(busy):
+        folder=DATA/book/str(num)/prov
+        if not folder.is_dir(): continue
+        if (book,num,prov) in busy: continue   # 有未完成 job：整个目录不动
+        for item in list(folder.rglob('*')):
+            if item.is_file() and item.as_posix() not in keep: drop(item)
+        for item in sorted(folder.rglob('*'),reverse=True):
+            if item.is_dir():
+                try: item.rmdir()
+                except OSError: pass
+
+    known={(r['book'],r['num'],r['provider']) for r in rows}
+    if DATA.is_dir():
+        for bookdir in DATA.iterdir():
+            if not bookdir.is_dir(): continue
+            for epdir in bookdir.iterdir():
+                if not epdir.is_dir() or not epdir.name.isdigit(): continue
+                for provdir in epdir.iterdir():
+                    if provdir.is_dir() and (bookdir.name,int(epdir.name),provdir.name) not in known:
+                        for item in list(provdir.rglob('*')):
+                            if item.is_file(): drop(item)
+                        for item in sorted(provdir.rglob('*'),reverse=True):
+                            try: item.rmdir()
+                            except OSError: pass
+    return {'removed':removed,'freed_mb':round(freed/2**20,1),
+            'expired_jobs':len(expired),'keep_days':keep_days,'keep_variants':keep_variants}
+
 
 def status(bid):
     with db() as c:
@@ -144,6 +218,8 @@ class Handler(BaseHTTPRequestHandler):
                 'figure{margin:0}img,video{width:100%;border-radius:4px;display:block;background:#000}figcaption{font-size:13px;color:#a8b4ad;padding-top:6px}'
                 'p{color:#a8b4ad}</style><h1>分镜对照</h1><p>同一段《三途志》序章，三种来源。GPT 走 2×2 联系表；本地模型按四条英文提示逐格生成。</p>'
                 +body).encode(),'text/html; charset=utf-8')
+        if path=='sweep' and method=='POST':
+            return self.send(200,json.dumps(sweep(),ensure_ascii=False).encode(),'application/json')
         if path=='call' and method=='POST':
             name,args=data.get('name'),data.get('arguments',{})
             if not isinstance(args,dict): raise ValueError('invalid arguments')

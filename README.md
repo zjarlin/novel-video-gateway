@@ -46,6 +46,12 @@ abstract ink splatter. With prompts, the text model only needs the workspace id 
 never the novel body, so tool calls stay cheap. GPT mode works without prompts, but prompts also improve
 storyboard panel control.
 
+Episode MP4s are a server-side cache, not archival storage. A sweep runs hourly (and on `POST /sweep`):
+finished jobs lose every intermediate frame/audio/segment, only the newest `NOVEL_KEEP_VARIANTS` (default 1)
+MP4 per (book, episode, provider) is kept, and MP4s older than `NOVEL_KEEP_DAYS` (default 7) are deleted with
+`jobs.file` cleared. Queued/running/failed jobs keep their intermediates for resume. Download the video and
+store it yourself; after expiry the episode must be regenerated.
+
 A single background worker persists the queue in SQLite (`state=queued/running/complete/failed`,
 `done/total/stage`). Every artifact is named by the digest of its inputs and atomically renamed from
 `.partial`, so a failed or restarted episode reuses completed images/audio/segments. Restart resets
