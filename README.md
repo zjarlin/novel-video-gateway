@@ -74,3 +74,10 @@ content. Route function calls to `POST /call` as
 then poll `GET /workspaces/{id}` from the client. The model should not loop on status; let the client poll
 and only call the gateway again on failure or for the next episode. Fetch `GET /jobs/{id}/video` after
 completion.
+
+## Deploy
+
+`deploy/install.sh` installs the systemd unit and restarts the service on the target host (root required,
+`/etc/novel-video.env` must already exist). `deploy/novel-video.service` runs the gateway as a DynamicUser
+with `StateDirectory=novel-video-gateway`, so data lands in `/var/lib/private/novel-video-gateway`.
+`deploy/canvas-proxy.js` is the mount used by the canvas app to expose `/novel` behind its Basic auth.
