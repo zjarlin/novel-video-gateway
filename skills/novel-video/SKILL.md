@@ -1,0 +1,11 @@
+---
+name: novel-video
+description: 通过小说视频网关推进单集、恢复中断任务或查询成片，不把整部小说放入模型上下文。
+---
+使用当前页面所在的网关目录作为 API 基址。让客户端直接把 UTF-8 小说提交给 POST workspaces（JSON: title、text），不要让语言模型读取或转述全文。已有 workspace ID 就跳过上传。
+
+客户端读取 GET tools.json 注册两个 function tools；收到 tool call 后，将 {name, arguments} 作为 JSON POST 到 call，arguments 是对象，不是 JSON 字符串。鉴权由客户端保管，不在提示词里传密码。复制提示词本身不会给模型新增联网权限。
+
+先 novel_status；仅对用户指定的一集调用 novel_advance(workspace, episode, provider)。默认 local，只有明确要求 GPT 生图才传 gpt。不主动展开其他集。成功排队后返回 job ID，由客户端轮询进度，别让模型循环消耗 token。失败时报告 stage 和 error，不自动重试计费请求。修复后再次 advance 复用成功的步骤。完成后返回 jobs/{job}/video。
+
+人物有明确设定时，客户端可 POST workspaces/{workspace}/cast（JSON: cast 对象，整体替换）。每个人物可配置 aliases、appearance、voice。voice 必须是服务端已有音色名。再次推进相同集会按变化复用产物。

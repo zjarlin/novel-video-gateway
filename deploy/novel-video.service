@@ -1,0 +1,17 @@
+[Unit]
+Description=Novel video workspace gateway
+After=network-online.target
+[Service]
+WorkingDirectory=/opt/novel-video-gateway
+ExecStart=/usr/bin/python3 gateway.py
+EnvironmentFile=/etc/novel-video.env
+DynamicUser=true
+StateDirectory=novel-video-gateway
+Nice=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target

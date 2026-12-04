@@ -1,0 +1,4 @@
+[
+ {"type":"function","function":{"name":"novel_status","description":"Read compact progress. No novel text is returned.","parameters":{"type":"object","properties":{"workspace":{"type":"string"}},"required":["workspace"],"additionalProperties":false}}},
+ {"type":"function","function":{"name":"novel_advance","description":"Queue or resume one episode. Repeated calls are idempotent. Default local; GPT images require explicit opt-in.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"episode":{"type":"integer","minimum":1},"provider":{"type":"string","enum":["local","gpt"]}},"required":["workspace","episode"],"additionalProperties":false}}}
+]

@@ -1,0 +1,11 @@
+# Novel Video Gateway
+
+Self-hosted HTTP service for turning a UTF-8 novel into four-shot narrated episode previews. No text LLM is required. The deterministic planner samples four positions in each chapter; it is an extractive baseline, not a semantic screenplay writer. Character attribution is heuristic. Supply a cast dictionary for reliable aliases, appearance and configured GPT-SoVITS reference voices. Unattributed narration uses the narrator.
+
+Python 3.10+, ffmpeg with libx264, a GPT-SoVITS v1 synthesis endpoint, and either a ComfyUI DiffusersLoader pipeline or an OpenAI-compatible Images endpoint. Set `NOVEL_PORT`, `NOVEL_DATA`, `TTS_BASE`; for local images set `COMFY_BASE`, `COMFY_KEY`, `COMFY_MODEL`; for GPT set `IMAGE_BASE` (including `/v1`), `IMAGE_KEY`, `IMAGE_MODEL`. `VOICE_PROFILES` optionally maps voice names to provider reference parameters. Start `python3 gateway.py` (one process per data directory). It listens only on loopback. Place it behind an authenticated reverse proxy stripping the mount prefix. All authenticated users share one project space.
+
+Upload via the page, or POST `workspaces` with `{ "title":"Book", "text":"..." }`. GET `workspaces/{id}` returns compact progress. POST `workspaces/{id}/advance` with `{ "episode":1, "provider":"local" }`. A single background worker persists the queue in SQLite; successful artifacts are atomically renamed and reused by input digest. Restart resumes running jobs. A crash after the provider accepts a request but before the local artifact commits can repeat that single request. Updated source text creates a new workspace; cast edits keep the workspace. Do not remove individual cache files while a job is active. Back up the entire data directory together.
+
+GPT mode requests one 2×2 storyboard image per episode, crops four panels, synthesizes four narration clips and encodes the MP4. Preview quality depends on panel alignment and casting. Never silently falls back to another image model. Local mode requests four separate images. No paid-provider requests are needed to query progress.
+
+The page exposes the copyable skill and `tools.json`. Route function calls to POST `call` as `{ "name":"novel_status", "arguments":{"workspace":"…"} }`. Fetch `jobs/{id}/video` after completion.
