@@ -173,6 +173,11 @@ def local_frame(shot):
         '5':node('EmptyLatentImage',width=832,height=1216,batch_size=1),
         '6':node('KSampler',model=['1',0],positive=['3',0],negative=['4',0],latent_image=['5',0],seed=int(shot.get('seed') or digest(shot)[:8],16),steps=28,cfg=6,sampler_name='euler_ancestral',scheduler='normal',denoise=1),
         '7':node('VAEDecode',samples=['6',0],vae=['1',2]),'8':node('SaveImage',images=['7',0],filename_prefix='novel-gateway')}
+    busy=int(os.getenv('COMFY_BUSY_SECONDS','0'))
+    if busy:
+        q=json.loads(request(base+'/queue',key=key))
+        if len(q.get('queue_running',[]))+len(q.get('queue_pending',[]))>busy:
+            raise ValueError(f'ComfyUI 队列已有 {len(q.get("queue_running",[]))+len(q.get("queue_pending",[]))} 个任务，超过 COMFY_BUSY_SECONDS={busy}，稍后重试')
     pid=json.loads(request(base+'/prompt',{'prompt':wf},key))['prompt_id']
     deadline=time.time()+float(os.getenv('COMFY_WAIT_SECONDS','900'))
     while time.time()<deadline:

@@ -16,6 +16,9 @@ DiffusersLoader pipeline or an OpenAI-compatible Images endpoint.
 
 Environment: `NOVEL_PORT`, `NOVEL_DATA`, `TTS_BASE`; for local images `COMFY_BASE`, `COMFY_KEY`,
 `COMFY_MODEL`; for GPT images `IMAGE_BASE` (including `/v1`), `IMAGE_KEY`, `IMAGE_MODEL`.
+`COMFY_WAIT_SECONDS` (default 900) bounds how long one image waits in the ComfyUI queue;
+`COMFY_BUSY_SECONDS` (default 0 = off) fails fast when the upstream queue already has that many
+running+pending tasks, which is useful on a shared GPU. `NOVEL_STATUS_LIMIT` caps status rows (default 300).
 `VOICE_PROFILES` optionally maps voice names to provider reference parameters. Run
 `python3 gateway.py` (one process per data directory). It listens only on loopback; put it behind an
 authenticated reverse proxy that strips the mount prefix. All authenticated users share one project space.
