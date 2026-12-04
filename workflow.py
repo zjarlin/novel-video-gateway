@@ -1,4 +1,6 @@
 import base64
+import wave
+import io
 import hashlib
 import json
 import os
@@ -31,7 +33,8 @@ def chapters(text):
 
 
 def storyboard(body, cast):
-    sentences = [s.strip() for s in re.findall(r'[^。！？!?\n]+[。！？!?]?[”」』]?', body) if s.strip()]
+    # 只取含中文的最短完整句，避免把括号、符号和空句送进配音
+    sentences = [s.strip() for s in re.findall(r'[^。！？!?\n]+[。！？!?]?[”」』]?', body) if re.search(r'[\u4e00-\u9fff]', s)]
     if not sentences:
         raise ValueError('章节无正文')
     names = re.findall(r'([\u4e00-\u9fff]{2,3})(?:低声说|回答道|问道|说道|答道)', body)
@@ -42,7 +45,8 @@ def storyboard(body, cast):
         scene = sentences[j][:180]
         roles = [n for n,p in people.items() if any(a in scene for a in [n,*p.get('aliases',[])])]
         speaker = next((n for n in roles if re.search(re.escape(n)+r'.{0,4}(?:问|答|说|道)[：:，,]?\s*[“「]', scene)), None)
-        shots.append(dict(scene=scene, narration=scene[:100], cast=roles,
+        spoken = re.sub(r'[（）()「」『』“”"「」]', '', scene)[:60].strip() or '画面渐暗。'
+        shots.append(dict(scene=scene, narration=spoken, cast=roles,
                           appearance=[people[n].get('appearance','') for n in roles],
                           voice=people.get(speaker,{}).get('voice','narrator')))
     return shots
@@ -92,6 +96,20 @@ def local_frame(shot):
     raise TimeoutError('ComfyUI 等待超时')
 
 
+def wav_bytes(payload):
+    try:
+        with wave.open(io.BytesIO(payload)) as wav:
+            if wav.getnframes() < wav.getframerate() // 2: raise ValueError()
+            wav.readframes(1)
+    except Exception:
+        raise ValueError('TTS 返回的音频为空或损坏')
+    return payload
+
+
+def wav_seconds(path):
+    with wave.open(str(path)) as wav: return wav.getnframes()/wav.getframerate()
+
+
 def ff(*args):
     subprocess.run(['ffmpeg','-nostdin','-y','-loglevel','error','-filter_threads','1',*map(str,args)], check=True,timeout=900)
 
@@ -125,8 +143,9 @@ def episode(folder, shots, provider, report):
         profile=voices.get(s['voice'],{})
         wav=step(f'voice{i+1}','.wav',[s['narration'],s['voice'],profile],lambda _:request(os.environ['TTS_BASE'].rstrip('/')+'/',
                  dict(profile,text=s['narration'],text_language='zh')))
-        segments.append(step(f'shot{i+1}','.mp4',[img.name,wav.name,1],lambda p:ff('-loop','1','-framerate','24','-i',img,'-i',wav,
-                 '-vf','scale=512:768:force_original_aspect_ratio=increase,crop=512:768,setsar=1','-threads','2','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-c:a','aac','-ar','32000','-ac','1','-shortest',p)))
+        seconds=wav_seconds(wav)
+        segments.append(step(f'shot{i+1}','.mp4',[img.name,wav.name,seconds],lambda p:ff('-loop','1','-framerate','24','-i',img,'-i',wav,
+                 '-vf','scale=512:768:force_original_aspect_ratio=increase,crop=512:768,setsar=1','-t',f'{seconds:.2f}','-threads','2','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-c:a','aac','-ar','32000','-ac','1',p)))
     listing=folder/'concat.txt'; listing.write_text(''.join(f"file '{p.name}'\n" for p in segments))
     final=step('episode','.mp4',[p.name for p in segments],lambda p:ff('-f','concat','-safe','1','-i',listing,'-c','copy','-movflags','+faststart',p))
     report(total,total,'complete'); return final
