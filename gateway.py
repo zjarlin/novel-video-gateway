@@ -172,7 +172,10 @@ def status(bid):
     with db() as c:
         b=c.execute('SELECT * FROM books WHERE id=?',(bid,)).fetchone()
         if not b: raise KeyError
-        jobs=[dict(r) for r in c.execute('SELECT id,num,provider,state,done,total,stage,error,file FROM jobs WHERE book=? ORDER BY rowid DESC LIMIT 50',(bid,))]
+        try: configured=int(os.getenv('NOVEL_STATUS_LIMIT','300'))
+        except ValueError: configured=300
+        limit=max(50,min(1000,configured))
+        jobs=[dict(r) for r in c.execute('SELECT id,num,provider,state,done,total,stage,error,file FROM jobs WHERE book=? ORDER BY rowid DESC LIMIT ?',(bid,limit))]
         for j in jobs:
             # 只有文件还在时才给出视频地址，过期后客户端按 404 处理
             j['video']=f"jobs/{j['id']}/video" if j['state']=='complete' and j['file'] and Path(j['file']).is_file() else ''

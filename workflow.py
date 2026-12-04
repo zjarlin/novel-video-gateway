@@ -174,14 +174,15 @@ def local_frame(shot):
         '6':node('KSampler',model=['1',0],positive=['3',0],negative=['4',0],latent_image=['5',0],seed=int(shot.get('seed') or digest(shot)[:8],16),steps=28,cfg=6,sampler_name='euler_ancestral',scheduler='normal',denoise=1),
         '7':node('VAEDecode',samples=['6',0],vae=['1',2]),'8':node('SaveImage',images=['7',0],filename_prefix='novel-gateway')}
     pid=json.loads(request(base+'/prompt',{'prompt':wf},key))['prompt_id']
-    for _ in range(600):
+    deadline=time.time()+float(os.getenv('COMFY_WAIT_SECONDS','900'))
+    while time.time()<deadline:
         h=json.loads(request(base+'/history/'+pid,key=key)).get(pid,{})
         if h.get('status',{}).get('status_str')=='error': raise ValueError('ComfyUI 生成失败')
         if h.get('outputs',{}).get('8'):
             image=h['outputs']['8']['images'][0]
             return request(base+'/view?'+urllib.parse.urlencode(image),key=key)
         time.sleep(2)
-    raise TimeoutError('ComfyUI 等待超时')
+    raise TimeoutError('ComfyUI 排队超时（COMFY_WAIT_SECONDS）')
 
 
 def wav_bytes(payload):
