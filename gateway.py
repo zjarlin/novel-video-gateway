@@ -135,6 +135,19 @@ def sweep(keep_days=None, keep_variants=None):
         with db() as c:
             for jid in expired: c.execute("UPDATE jobs SET file='' WHERE id=?",(jid,))
 
+    # 失败 job 的中间产物只为「马上重试」保留；超过 keep_days 的失败缓存也清掉
+    for r in rows:
+        if r['state']!='failed': continue
+        folder=DATA/r['book']/str(r['num'])/r['provider']
+        if not folder.is_dir(): continue
+        if any(o['state'] in ('queued','running') and o['book']==r['book'] and o['num']==r['num']
+               and o['provider']==r['provider'] for o in rows): continue
+        try: age=now-folder.stat().st_mtime
+        except OSError: continue
+        if age<=keep_days*86400: continue
+        for item in list(folder.rglob('*')):
+            if item.is_file(): drop(item)
+
     # 同一集目录里只留 keep 的成片 + 未完成 job 的全部产物
     busy={}
     for r in rows:

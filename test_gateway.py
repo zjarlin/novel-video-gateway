@@ -114,6 +114,19 @@ class WorkflowTest(unittest.TestCase):
             with g.db() as c:
                 self.assertEqual(c.execute('select file from jobs where id=?',(j['job'],)).fetchone()[0],'')
 
+    def test_sweep_expires_stale_failed_cache(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(g,'DATA',Path(tmp)):
+            g.init()
+            bid=g.ingest('t','第一章 雪\n风起。雪落。天晴。日出。',{})['workspace']
+            j=g.enqueue(bid,1,'local')
+            folder=Path(tmp)/bid/'1'/'local'; folder.mkdir(parents=True)
+            png=folder/'frame1-a.png'; png.write_bytes(b'x'*10)
+            import os as _os; old=1_600_000_000
+            _os.utime(png,(old,old)); _os.utime(folder,(old,old))
+            with g.db() as c: c.execute("update jobs set state='failed' where id=?",(j['job'],))
+            g.sweep(keep_days=1)
+            self.assertFalse(png.exists())
+
     def test_chapters_keep_every_heading(self):
         text='序章 灾星现\n大雪。\n第一章 离城\n雪停。\n番外 旧事\n多年后。'
         parts=w.chapters(text)
