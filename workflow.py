@@ -34,8 +34,18 @@ def chapters(text):
 
 META = re.compile(r'(求收藏|求订阅|求推荐|求月票|打赏|本章未完|点击下一页|新书开篇|新书上传|'
                    r'感谢.{0,12}(打赏|支持)|作者的话|更新说明|PS[:：]|ps[:：]|请多多支持|'
-                   r'起点中文网|纵横中文网|创世中文网|QQ阅读|手机用户请|全文阅读)')
+                   r'起点中文网|纵横中文网|创世中文网|QQ阅读|手机用户请|全文阅读|'
+                   r'[一两三四五六七八九十\d]\s*更[，,。！!]|今r[iì]|明r[iì]|晚上还有|'
+                   r'推荐票|月票|收藏本书|加入书架|章节报错|手机版阅读)')
 NAME_VERB = re.compile(r'([\u4e00-\u9fff]{2,3})(?:低声说|低声问道|回答道|回答|问道|问说|说道|笑道|喊道|答道|叹道|喝道|叫道)')
+
+
+def clean_name(word):
+    # 「那和尚说」抓到的是「那和尚」，指标词要剥掉
+    for prefix in ('那', '这', '此', '该', '其'):
+        if len(word) > 2 and word.startswith(prefix):
+            word = word[1:]
+    return word if len(word) >= 2 else ''
 
 
 def usable(sentence):
@@ -48,7 +58,7 @@ def storyboard(body, cast):
     sentences = [t for s in re.findall(r'[^。！？!?\n]+[。！？!?]?[”」』]?', body) if usable(s) for t in [s.strip()]]
     if not sentences:
         raise ValueError('章节无正文')
-    names = NAME_VERB.findall(body)
+    names = [n for n in (clean_name(w) for w in NAME_VERB.findall(body)) if n]
     people = {**{n:{} for n in names}, **cast}
     shots = []
     for i in range(4):
@@ -84,8 +94,9 @@ def is_name(word):
 def suggest_cast(text, limit=12):
     # 只统计有明确说话动作、且不像副词/虚词的名字，避免把「然后说道」当成人物
     counts = {}
-    for name in NAME_VERB.findall(text):
-        if is_name(name): counts[name] = counts.get(name, 0) + 1
+    for raw in NAME_VERB.findall(text):
+        name = clean_name(raw)
+        if name and is_name(name): counts[name] = counts.get(name, 0) + 1
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
     return [{'name': n, 'mentions': c} for n, c in ranked[:limit]]
 
