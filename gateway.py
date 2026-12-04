@@ -58,8 +58,9 @@ def direction(value, count=4):
     return out
 
 
-def enqueue(bid,num,provider,prompts=None):
+def enqueue(bid,num,provider,prompts=None,variant=''):
     if provider not in ('local','gpt'): raise ValueError('图片来源须为 local 或 gpt')
+    variant=re.sub(r'[^0-9A-Za-z_-]','',str(variant))[:32]
     with db() as c:
         book=c.execute('SELECT * FROM books WHERE id=?',(bid,)).fetchone()
         if not book: raise KeyError
@@ -69,7 +70,10 @@ def enqueue(bid,num,provider,prompts=None):
         hints=direction(prompts)
         if hints:
             for shot,text in zip(shots,hints): shot['prompt']=text
-        jid=digest([bid,num,provider,shots,os.getenv('IMAGE_MODEL') if provider=='gpt' else os.getenv('COMFY_MODEL')])[:24]
+        if variant:
+            # 换变体时给每格换种子，否则会命中同一张缓存图
+            for n,shot in enumerate(shots): shot['seed']=digest([shot['scene'],shot.get('prompt',''),variant,n])[:8]
+        jid=digest([bid,num,provider,shots,variant,os.getenv('IMAGE_MODEL') if provider=='gpt' else os.getenv('COMFY_MODEL')])[:24]
         c.execute("INSERT OR IGNORE INTO jobs VALUES(?,?,?,?,?,'queued',0,?,'queued','','')",(jid,bid,num,provider,json.dumps(shots,ensure_ascii=False),14 if provider=='gpt' else 13))
         c.execute("UPDATE jobs SET state='queued',error='' WHERE id=? AND state='failed'",(jid,))
     return {'job':jid,'workspace':bid}
@@ -119,9 +123,27 @@ class Handler(BaseHTTPRequestHandler):
             data=json.loads(self.rfile.read(size))
             if not isinstance(data,dict): raise ValueError('JSON object required')
         if method=='GET' and path=='pilot':
-            folder=ROOT/'public'/'pilot'; items=sorted(folder.glob('*')) if folder.is_dir() else []
-            cards=''.join((f'<video controls src="pilot/{f.name}"></video>' if f.suffix=='.mp4' else f'<img alt="{f.name}" src="pilot/{f.name}">') for f in items)
-            return self.send(200,('<meta charset="utf-8"><title>GPT pilot</title><style>body{background:#1b1f1d;color:#eef;font:16px sans-serif;margin:24px}img,video{max-width:100%;display:block;margin:0 0 18px}</style><h1>GPT 分镜对照</h1>'+cards).encode(),'text/html; charset=utf-8')
+            folder=ROOT/'public'/'pilot'
+            manifest=folder/'manifest.json'
+            def card(name,label):
+                if not re.fullmatch(r'[A-Za-z0-9_.-]+',name): return ''
+                media=(f'<video controls preload="metadata" src="pilot/{name}"></video>' if name.endswith('.mp4')
+                       else f'<a href="pilot/{name}"><img loading="lazy" alt="{label}" src="pilot/{name}"></a>')
+                return f'<figure>{media}<figcaption>{label}</figcaption></figure>'
+            if manifest.is_file():
+                groups=json.loads(manifest.read_text())
+                body=''.join('<section><h2>'+g['group']+'</h2><div class="grid">'
+                             +''.join(card(i['src'],i.get('label','')) for i in g['items'])+'</div></section>'
+                             for g in groups if isinstance(g,dict))
+            else:
+                items=sorted(folder.glob('*')) if folder.is_dir() else []
+                body='<section><div class="grid">'+''.join(card(f.name,f.name) for f in items)+'</div></section>'
+            return self.send(200,('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<title>分镜对照</title><style>body{background:#141817;color:#e8efe9;font:16px/1.5 system-ui,sans-serif;margin:0;padding:24px}'
+                'h1{font-size:24px}h2{font-size:17px;margin:28px 0 8px;color:#9fd8bd}.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}'
+                'figure{margin:0}img,video{width:100%;border-radius:4px;display:block;background:#000}figcaption{font-size:13px;color:#a8b4ad;padding-top:6px}'
+                'p{color:#a8b4ad}</style><h1>分镜对照</h1><p>同一段《三途志》序章，三种来源。GPT 走 2×2 联系表；本地模型按四条英文提示逐格生成。</p>'
+                +body).encode(),'text/html; charset=utf-8')
         if path=='call' and method=='POST':
             name,args=data.get('name'),data.get('arguments',{})
             if not isinstance(args,dict): raise ValueError('invalid arguments')
@@ -138,7 +160,7 @@ class Handler(BaseHTTPRequestHandler):
                 result={'workspace':args['workspace'],'cast':json.loads(book['cast']),
                         'candidates':suggest_cast(''.join(t for _,t in json.loads(book['chapters'])))}
             elif name=='novel_status': result=status(args['workspace'])
-            elif name=='novel_advance': result=enqueue(args['workspace'],args['episode'],args.get('provider','local'),args.get('prompts'))
+            elif name=='novel_advance': result=enqueue(args['workspace'],args['episode'],args.get('provider','local'),args.get('prompts'),args.get('variant',''))
             else: raise ValueError('unknown tool')
         elif path=='workspaces' and method=='POST': result=ingest(data.get('title','小说'),data.get('text'),checkcast(data.get('cast',{})))
         elif m:=re.fullmatch(r'workspaces/([0-9a-f]{24})(?:/(advance|cast|shots))?',path):
@@ -153,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
                 shots=storyboard(parts[num-1][1],json.loads(book['cast']))
                 result={'workspace':bid,'episode':num,'title':parts[num-1][0],
                         'shots':[{'scene':x['scene'],'narration':x['narration'],'cast':x['cast']} for x in shots]}
-            elif action=='advance' and method=='POST': result=enqueue(bid,data.get('episode',1),data.get('provider','local'),data.get('prompts'))
+            elif action=='advance' and method=='POST': result=enqueue(bid,data.get('episode',1),data.get('provider','local'),data.get('prompts'),data.get('variant',''))
             elif action=='cast' and method=='GET':
                 with db() as c: book=c.execute('SELECT * FROM books WHERE id=?',(bid,)).fetchone()
                 if not book: raise KeyError

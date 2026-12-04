@@ -123,9 +123,33 @@ def sheet(shots):
 
 
 LOCAL_STYLE = ('masterpiece, best quality, very aesthetic, cinematic lighting, detailed background, '
-               'chinese clothes, hanfu, ancient china, ')
+               'chinese clothes, hanfu, ancient china, realistic proportions, human, ')
+
+# NoobAI/Illustrious 这类 booru 标签底模对 "elderly man" 这种自然语言不敏感，默认会画成少女。
+# 用标签把主体性别/年龄钉死，否则「老者」「王」都会变成年轻女性。
+MALE_WORDS = ('man', 'men', 'boy', 'male', 'elderly', 'old ', 'scholar', 'king', 'emperor', 'monk',
+              'priest', 'general', 'soldier', 'father', 'brother', 'husband', 'lord', 'master',
+              'disciple', 'astronomer', 'official', 'servant', 'guard', 'bandit', 'taoist')
+FEMALE_WORDS = ('woman', 'women', 'girl', 'female', 'lady', 'queen', 'princess', 'mother', 'sister',
+                'wife', 'concubine', 'maid', 'nun', 'goddess')
+
+
+def local_subject(text, scene=''):
+    low = text.lower()
+    male = sum(low.count(w) for w in MALE_WORDS)
+    female = sum(low.count(w) for w in FEMALE_WORDS)
+    if male and male >= female:
+        tags = '1boy, solo, male focus, '
+        if any(w in low for w in ('elderly', 'old man', 'old scholar', 'grey beard', 'white beard')):
+            tags += 'old man, mature male, beard, wrinkles, '
+        return tags
+    if female:
+        return '1girl, solo, female focus, '
+    return ''
 LOCAL_NEGATIVE = ('worst quality, low quality, lowres, blurry, jpeg artifacts, text, watermark, signature, '
-                  'username, modern clothing, extra digits, deformed, bad anatomy, abstract, ink splatter')
+                  'username, modern clothing, extra digits, deformed, bad anatomy, abstract, ink splatter, '
+                  '1girl, female, woman, girl, anime girl, cute, chibi, shiny skin, modern objects, wine glass, '
+                  'furry, anthro, animal head, muzzle, kemono, tiger head, cat ears, animal ears, tail')
 
 
 def local_frame(shot):
@@ -133,10 +157,10 @@ def local_frame(shot):
     def node(kind, **inputs): return dict(class_type=kind,inputs=inputs)
     wf={'1':node('DiffusersLoader',model_path=os.environ['COMFY_MODEL']),
         '2':node('CLIPSetLastLayer',clip=['1',1],stop_at_clip_layer=-2),
-        '3':node('CLIPTextEncode',clip=['2',0],text=LOCAL_STYLE+frame_prompt(shot)),
+        '3':node('CLIPTextEncode',clip=['2',0],text=LOCAL_STYLE+local_subject(frame_prompt(shot))+frame_prompt(shot)),
         '4':node('CLIPTextEncode',clip=['2',0],text=LOCAL_NEGATIVE),
         '5':node('EmptyLatentImage',width=832,height=1216,batch_size=1),
-        '6':node('KSampler',model=['1',0],positive=['3',0],negative=['4',0],latent_image=['5',0],seed=int(digest(shot)[:8],16),steps=26,cfg=6,sampler_name='euler_ancestral',scheduler='normal',denoise=1),
+        '6':node('KSampler',model=['1',0],positive=['3',0],negative=['4',0],latent_image=['5',0],seed=int(shot.get('seed') or digest(shot)[:8],16),steps=28,cfg=6,sampler_name='euler_ancestral',scheduler='normal',denoise=1),
         '7':node('VAEDecode',samples=['6',0],vae=['1',2]),'8':node('SaveImage',images=['7',0],filename_prefix='novel-gateway')}
     pid=json.loads(request(base+'/prompt',{'prompt':wf},key))['prompt_id']
     for _ in range(600):
@@ -189,7 +213,8 @@ def episode(folder, shots, provider, report):
     segments=[]
     for i,s in enumerate(shots):
         crop=f'crop=iw/2:ih/2:{i%2}*iw/2:{i//2}*ih/2'
-        img=step(f'frame{i+1}','.png',[board.name if board else os.getenv('COMFY_MODEL'),frame_prompt(s)],
+        img=step(f'frame{i+1}','.png',
+                 [board.name,frame_prompt(s)] if board else [os.getenv('COMFY_MODEL'),LOCAL_STYLE,LOCAL_NEGATIVE,frame_prompt(s)],
                  lambda p:ff('-i',board,'-vf',crop,'-frames:v',1,p) if board else local_frame(s))
         voices=json.loads(os.getenv('VOICE_PROFILES','{}'))
         if s['voice']!='narrator' and s['voice'] not in voices: raise ValueError('未配置角色音色: '+s['voice'])
