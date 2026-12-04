@@ -172,7 +172,11 @@ def status(bid):
     with db() as c:
         b=c.execute('SELECT * FROM books WHERE id=?',(bid,)).fetchone()
         if not b: raise KeyError
-        jobs=[dict(r) for r in c.execute('SELECT id,num,provider,state,done,total,stage,error FROM jobs WHERE book=? ORDER BY rowid DESC LIMIT 50',(bid,))]
+        jobs=[dict(r) for r in c.execute('SELECT id,num,provider,state,done,total,stage,error,file FROM jobs WHERE book=? ORDER BY rowid DESC LIMIT 50',(bid,))]
+        for j in jobs:
+            # 只有文件还在时才给出视频地址，过期后客户端按 404 处理
+            j['video']=f"jobs/{j['id']}/video" if j['state']=='complete' and j['file'] and Path(j['file']).is_file() else ''
+            j.pop('file',None)
         return dict(workspace=bid,title=b['title'],episodes=len(json.loads(b['chapters'])),jobs=jobs)
 
 class Handler(BaseHTTPRequestHandler):
