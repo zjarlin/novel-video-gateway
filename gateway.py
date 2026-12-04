@@ -105,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data,dict): raise ValueError('JSON object required')
         if method=='GET' and path=='pilot':
             folder=ROOT/'public'/'pilot'; items=sorted(folder.glob('*')) if folder.is_dir() else []
-            cards=''.join(('<video controls src="pilot/%s"></video>' if f.suffix=='.mp4' else '<img alt="%s" src="pilot/%s">')%(f.name,f.name) for f in items)
+            cards=''.join((f'<video controls src="pilot/{f.name}"></video>' if f.suffix=='.mp4' else f'<img alt="{f.name}" src="pilot/{f.name}">') for f in items)
             return self.send(200,('<meta charset="utf-8"><title>GPT pilot</title><style>body{background:#1b1f1d;color:#eef;font:16px sans-serif;margin:24px}img,video{max-width:100%;display:block;margin:0 0 18px}</style><h1>GPT 分镜对照</h1>'+cards).encode(),'text/html; charset=utf-8')
         if path=='call' and method=='POST':
             name,args=data.get('name'),data.get('arguments',{})
