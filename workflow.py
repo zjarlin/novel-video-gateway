@@ -133,11 +133,18 @@ def sheet(shots):
     return base64.b64decode(data['data'][0]['b64_json'],validate=True)
 
 
-LOCAL_STYLE = ('masterpiece, best quality, very aesthetic, cinematic lighting, detailed background, '
-               'chinese clothes, hanfu, ancient china, realistic proportions, human, ')
+# 写实摄影底模（CyberRealistic / RealVisXL 一类，SDXL 架构）吃自然语言，不吃 booru 标签。
+# 之前那套 1boy/1girl/male focus 是给 NoobAI 这种二次元底模的补丁，对写实模型只会把画面拉成插画，已移除。
+# 默认写实摄影风格（另一个会话的改动）。COMFY_STYLE 可整体覆盖，用来复现旧缓存或做 A/B。
+# 注意：风格串参与帧缓存键，换风格会让旧的帧/片段缓存全部失效（等价于换一个变体）。
+LOCAL_STYLE = os.getenv('COMFY_STYLE') or (
+    "photorealistic cinematic film still, ancient Chinese period drama, natural skin texture, "
+    "physically accurate light, shallow depth of field, 35mm lens, subtle grain, "
+    "historically coherent hanfu costume, real human proportions, ")
+LEGACY_STYLE = ("masterpiece, best quality, very aesthetic, cinematic lighting, detailed background, "
+                "chinese clothes, hanfu, ancient china, realistic proportions, human, ")
 
-# NoobAI/Illustrious 这类 booru 标签底模对 "elderly man" 这种自然语言不敏感，默认会画成少女。
-# 用标签把主体性别/年龄钉死，否则「老者」「王」都会变成年轻女性。
+
 MALE_WORDS = ('man', 'men', 'boy', 'male', 'elderly', 'old ', 'scholar', 'king', 'emperor', 'monk',
               'priest', 'general', 'soldier', 'father', 'brother', 'husband', 'lord', 'master',
               'disciple', 'astronomer', 'official', 'servant', 'guard', 'bandit', 'taoist')
@@ -145,33 +152,36 @@ FEMALE_WORDS = ('woman', 'women', 'girl', 'female', 'lady', 'queen', 'princess',
                 'wife', 'concubine', 'maid', 'nun', 'goddess')
 
 
-def local_subject(text, scene=''):
+def local_subject(text, scene=""):
+    # 写实模型按语义理解主体，这里只用自然语言把年龄/性别钉住，不再用 danbooru 标签。
     low = text.lower()
     male = sum(low.count(w) for w in MALE_WORDS)
     female = sum(low.count(w) for w in FEMALE_WORDS)
     if male and male >= female:
-        tags = '1boy, solo, male focus, '
-        if any(w in low for w in ('elderly', 'old man', 'old scholar', 'grey beard', 'white beard')):
-            tags += 'old man, mature male, beard, wrinkles, '
-        return tags
+        if any(w in low for w in ("elderly", "old man", "old scholar", "grey beard", "white beard")):
+            return "an elderly man with a weathered wrinkled face and a grey beard, "
+        return "a man, "
     if female:
-        return '1girl, solo, female focus, '
-    return ''
-LOCAL_NEGATIVE = ('worst quality, low quality, lowres, blurry, jpeg artifacts, text, watermark, signature, '
-                  'username, modern clothing, extra digits, deformed, bad anatomy, abstract, ink splatter, '
-                  '1girl, female, woman, girl, anime girl, cute, chibi, shiny skin, modern objects, wine glass, '
-                  'furry, anthro, animal head, muzzle, kemono, tiger head, cat ears, animal ears, tail')
+        return "a woman, "
+    return ""
+
+
+LOCAL_NEGATIVE = ("anime, manga, cartoon, illustration, 2d, cel shading, cgi, 3d render, digital painting, "
+                  "airbrushed skin, plastic skin, doll-like face, big anime eyes, worst quality, low quality, "
+                  "lowres, blurry, jpeg artifacts, text, watermark, signature, username, logo, "
+                  "deformed anatomy, extra digits, bad hands, fused fingers, extra limbs, "
+                  "modern clothing, zippers, plastic objects, oversized breasts, chibi, furry, anthro, "
+                  "animal head, animal ears, tail, muzzle")
 
 
 def local_frame(shot):
     base,key = os.environ['COMFY_BASE'].rstrip('/'),os.environ['COMFY_KEY']
     def node(kind, **inputs): return dict(class_type=kind,inputs=inputs)
     wf={'1':node('DiffusersLoader',model_path=os.environ['COMFY_MODEL']),
-        '2':node('CLIPSetLastLayer',clip=['1',1],stop_at_clip_layer=-2),
-        '3':node('CLIPTextEncode',clip=['2',0],text=LOCAL_STYLE+local_subject(frame_prompt(shot))+frame_prompt(shot)),
-        '4':node('CLIPTextEncode',clip=['2',0],text=LOCAL_NEGATIVE),
+        '3':node('CLIPTextEncode',clip=['1',1],text=LOCAL_STYLE+local_subject(frame_prompt(shot))+frame_prompt(shot)),
+        '4':node('CLIPTextEncode',clip=['1',1],text=LOCAL_NEGATIVE),
         '5':node('EmptyLatentImage',width=832,height=1216,batch_size=1),
-        '6':node('KSampler',model=['1',0],positive=['3',0],negative=['4',0],latent_image=['5',0],seed=int(shot.get('seed') or digest(shot)[:8],16),steps=28,cfg=6,sampler_name='euler_ancestral',scheduler='normal',denoise=1),
+        '6':node('KSampler',model=['1',0],positive=['3',0],negative=['4',0],latent_image=['5',0],seed=int(shot.get('seed') or digest(shot)[:8],16),steps=28,cfg=int(os.getenv("COMFY_CFG","5")),sampler_name='euler_ancestral',scheduler='normal',denoise=1),
         '7':node('VAEDecode',samples=['6',0],vae=['1',2]),'8':node('SaveImage',images=['7',0],filename_prefix='novel-gateway')}
     busy=int(os.getenv('COMFY_BUSY_SECONDS','0'))
     if busy:
@@ -320,7 +330,8 @@ def episode(folder, shots, provider, report):
     done=0
     motion = h3_enabled()
     fell_back = []
-    total = (14 if provider=='gpt' else 13) + (4 if motion else 0)
+    # H3 不增加步骤：每个镜头仍是「帧 -> 配音 -> 片段」三步，只是片段从定格换成 H3。
+    total = 14 if provider == 'gpt' else 13
     def step(kind, ext, recipe, produce):
         nonlocal done
         path=folder/(kind+'-'+digest(recipe)[:24]+ext)

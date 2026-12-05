@@ -59,6 +59,9 @@ on the same ComfyUI host before encoding. Variables:
   model's 17k+5 grid; narration longer than that is frozen on the last frame (`tpad clone`) to fit.
 - `H3_STEPS` (default 6 with the 4-step turbo LoRA), `H3_MODEL` to override the int8 pruned UNet.
 - `H3_WAIT_SECONDS` (default 3600) and `H3_BUSY_SECONDS` (default 2) bound the shared queue.
+- `COMFY_STYLE` overrides the local still style string (default is a photorealistic film-still style).
+  The style participates in the frame cache key, so changing it invalidates old frames/segments — use a new
+  `variant` instead of expecting the old cache to be reused.
 - `H3_FALLBACK` (default off). **A failing H3 shot fails the episode** and keeps its frame/voice cache for a
   cheap retry; only `H3_FALLBACK=1` silently substitutes a still, and those segments use a separate cache
   key plus a `complete:h3-fallback` stage so a later strict retry regenerates them.
