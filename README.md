@@ -49,6 +49,27 @@ abstract ink splatter. With prompts, the text model only needs the workspace id 
 never the novel body, so tool calls stay cheap. GPT mode works without prompts, but prompts also improve
 storyboard panel control.
 
+### Motion (H3 image-to-video)
+
+By default every shot is a still image held for the narration length: the episode is a slideshow, **not**
+AI-generated motion. Set `H3_ENABLE=1` to turn each still into a real image-to-video clip with MiniMax H3
+on the same ComfyUI host before encoding. Variables:
+
+- `H3_ENABLE` (default off), `H3_MAX_SECONDS` (default 15). Narration is clamped to 124–362 frames on the
+  model's 17k+5 grid; narration longer than that is frozen on the last frame (`tpad clone`) to fit.
+- `H3_STEPS` (default 6 with the 4-step turbo LoRA), `H3_MODEL` to override the int8 pruned UNet.
+- `H3_WAIT_SECONDS` (default 3600) and `H3_BUSY_SECONDS` (default 2) bound the shared queue.
+- `H3_FALLBACK` (default off). **A failing H3 shot fails the episode** and keeps its frame/voice cache for a
+  cheap retry; only `H3_FALLBACK=1` silently substitutes a still, and those segments use a separate cache
+  key plus a `complete:h3-fallback` stage so a later strict retry regenerates them.
+- Finished episodes report `stage=complete:h3` (pure H3) or `complete:h3-fallback` (some stills) instead of
+  the plain `complete` used by the slideshow path.
+
+Cost: 512×768 H3 on the shared K100 takes roughly **14–15 minutes per shot** (141 frames measured 871 s),
+so one four-shot episode is about an hour of GPU time and occupies the shared queue. H3 also redraws details
+(e.g. a strange star became a moon, snowflakes became fuzzy balls) — it animates the still, it does not
+preserve it pixel-perfectly.
+
 Episode MP4s are a server-side cache, not archival storage. A sweep runs hourly (and on `POST /sweep`):
 finished jobs lose every intermediate frame/audio/segment, only the newest `NOVEL_KEEP_VARIANTS` (default 1)
 MP4 per (book, episode, provider) is kept, and MP4s older than `NOVEL_KEEP_DAYS` (default 7) are deleted with
@@ -64,7 +85,8 @@ variants are kept on disk). A crash after the provider accepts a request but bef
 commits can repeat that single request. Do not delete individual cache files while a job is active; back up
 the whole data directory together.
 
-Local mode requests four separate images, then concatenates four narrated 512x768 segments. GPT mode
+Local mode requests four separate images, then concatenates four narrated 512x768 segments; with
+`H3_ENABLE=1` each segment is a generated video clip rather than a held still. GPT mode
 requests one 2×2 storyboard image per episode, crops four panels, synthesizes four narration clips and
 encodes the MP4. GPT mode never silently falls back to another image model. Querying progress never
 triggers a paid request.

@@ -190,6 +190,91 @@ def local_frame(shot):
     raise TimeoutError('ComfyUI 排队超时（COMFY_WAIT_SECONDS）')
 
 
+H3_UNET = 'minimax_h3_fl2va_pruned_int8_convrot.safetensors'
+H3_CLIP = 'qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors'
+H3_VAE = 'minimax_h3_video_vae_int8_convrot.safetensors'
+H3_AVAE = 'minimax_h3_audio_vae_fp32.safetensors'
+H3_LORA = 'minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors'
+MOTION_SUFFIX = ('; subtle natural motion, slow camera push-in, wind moving cloth and hair, '
+                 'snow drifting through frame, no text')
+
+
+def h3_enabled():
+    return os.getenv('H3_ENABLE', '').lower() in ('1', 'true', 'yes')
+
+
+def h3_frames(seconds):
+    """把旁白时长换成模型训练过的 17k+5 帧网格，限制在 124..362（约 5..15 秒）。"""
+    raw = max(124, min(362, int(float(seconds) * 24) + 12))
+    return ((raw - 5 + 16) // 17) * 17 + 5
+
+
+def multipart_upload(name, data, base, key):
+    boundary = '----novel' + digest([name, len(data)])[:16]
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="{name}"\r\n'
+            f'Content-Type: image/png\r\n\r\n').encode() + data + b'\r\n'
+    body += (f'--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n').encode()
+    body += f'--{boundary}--\r\n'.encode()
+    req = urllib.request.Request(base + '/upload/image', body,
+        {'Content-Type': 'multipart/form-data; boundary=' + boundary, 'Authorization': 'Bearer ' + key})
+    with urllib.request.urlopen(req, timeout=180) as r:
+        return json.loads(r.read())['name']
+
+
+def h3_fallback():
+    """默认不降级：H3 失败就让整集失败并保留已完成的帧/配音，避免静帧冒充动态成片。
+    只有显式 H3_FALLBACK=1 才允许回退静帧，且回退产物使用独立缓存键，之后严格重试会重新生成。"""
+    return os.getenv('H3_FALLBACK', '').lower() in ('1', 'true', 'yes')
+
+
+def h3_video(shot, image, seconds):
+    """用 H3 图生视频把静帧变成带运动的片段，返回 mp4 字节。失败由 episode 决定是否降级。"""
+    base, key = os.environ['COMFY_BASE'].rstrip('/'), os.environ['COMFY_KEY']
+    name = 'novel-' + hashlib.sha256(image).hexdigest()[:20] + '.png'
+    multipart_upload(name, image, base, key)
+    seconds = min(float(seconds), float(os.getenv('H3_MAX_SECONDS', '15')))
+    length = h3_frames(seconds)
+    prompt = frame_prompt(shot) + MOTION_SUFFIX
+    def node(kind, **inputs): return dict(class_type=kind, inputs=inputs)
+    wf = {
+        '6': node('UNETLoader', unet_name=os.getenv('H3_MODEL', H3_UNET), weight_dtype='default'),
+        '13': node('CLIPLoader', clip_name=H3_CLIP, type='minimax', device='default'),
+        '11': node('VAELoader', vae_name=H3_VAE),
+        '24': node('VAELoader', vae_name=H3_AVAE),
+        '30': node('LoadImage', image=name),
+        '104': node('MiniMaxH3ImageToVideo', clip=['13', 0], vae=['11', 0], prompt=prompt,
+                    width=512, height=768, length=length, first_frame=['30', 0]),
+        '15': node('RandomNoise', noise_seed=int(shot.get('seed') or digest([shot.get('scene', ''), name])[:8], 16)),
+        '17': node('KSamplerSelect', sampler_name='res_multistep'),
+        '121': node('LoraLoaderModelOnly', model=['6', 0], lora_name=H3_LORA, strength_model=1.0),
+        '16': node('BasicGuider', model=['121', 0], conditioning=['104', 0]),
+        '9': node('BasicScheduler', scheduler='simple', steps=int(os.getenv('H3_STEPS', '6')), denoise=1.0, model=['121', 0]),
+        '14': node('SamplerCustomAdvanced', noise=['15', 0], guider=['16', 0], sampler=['17', 0],
+                   sigmas=['9', 0], latent_image=['104', 1]),
+        '10': node('VAEDecode', samples=['14', 0], vae=['11', 0]),
+        '23': node('VAEDecodeAudio', samples=['14', 0], vae=['24', 0]),
+        '91': node('CreateVideo', images=['10', 0], audio=['23', 0], fps=24),
+        '92': node('SaveVideo', video=['91', 0], filename_prefix='novel/h3', format='auto', codec='auto'),
+    }
+    busy = int(os.getenv('H3_BUSY_SECONDS', os.getenv('COMFY_BUSY_SECONDS', '0')))
+    if busy:
+        q = json.loads(request(base + '/queue', key=key))
+        if len(q.get('queue_running', [])) + len(q.get('queue_pending', [])) > busy:
+            raise ValueError('H3 队列已有 %d 个任务，超过 H3_BUSY_SECONDS=%d，稍后重试'
+                             % (len(q.get('queue_running', [])) + len(q.get('queue_pending', [])), busy))
+    pid = json.loads(request(base + '/prompt', {'prompt': wf}, key))['prompt_id']
+    deadline = time.time() + float(os.getenv('H3_WAIT_SECONDS', '3600'))
+    while time.time() < deadline:
+        h = json.loads(request(base + '/history/' + pid, key=key)).get(pid, {})
+        if h.get('status', {}).get('status_str') == 'error':
+            raise ValueError('H3 生成失败')
+        out = h.get('outputs', {}).get('92', {}).get('images') or []
+        if out:
+            return request(base + '/view?' + urllib.parse.urlencode(out[0]), key=key)
+        time.sleep(5)
+    raise TimeoutError('H3 排队/生成超时（H3_WAIT_SECONDS）')
+
+
 def wav_bytes(payload):
     try:
         with wave.open(io.BytesIO(payload)) as wav:
@@ -208,10 +293,34 @@ def ff(*args):
     subprocess.run(['ffmpeg','-nostdin','-y','-loglevel','error','-filter_threads','1',*map(str,args)], check=True,timeout=900)
 
 
+def _still(path, img, wav, seconds):
+    ff('-loop','1','-framerate','24','-i',img,'-i',wav,
+       '-vf','scale=512:768:force_original_aspect_ratio=increase,crop=512:768,setsar=1',
+       '-t',f'{seconds:.2f}','-threads','2','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p',
+       '-c:a','aac','-ar','32000','-ac','1',path)
+    return path
+
+
+def _fit_clip(path, clip, wav, seconds):
+    """H3 原始片段按旁白时长裁/循环到对齐，再换成本地旁白音轨。"""
+    folder = path.parent
+    raw = folder / (path.stem + '.h3.mp4')
+    raw.write_bytes(clip)
+    ff('-i',raw,'-i',wav,'-filter_complex',
+       '[0:v]scale=512:768:force_original_aspect_ratio=increase,crop=512:768,setsar=1,fps=24,'
+       'tpad=stop_mode=clone:stop_duration=30[v]',
+       '-map','[v]','-map','1:a','-t',f'{seconds:.2f}','-threads','2','-c:v','libx264','-preset','veryfast',
+       '-pix_fmt','yuv420p','-c:a','aac','-ar','32000','-ac','1',path)
+    raw.unlink(missing_ok=True)
+    return path
+
+
 def episode(folder, shots, provider, report):
     folder.mkdir(parents=True,exist_ok=True)
     done=0
-    total=14 if provider=='gpt' else 13
+    motion = h3_enabled()
+    fell_back = []
+    total = (14 if provider=='gpt' else 13) + (4 if motion else 0)
     def step(kind, ext, recipe, produce):
         nonlocal done
         path=folder/(kind+'-'+digest(recipe)[:24]+ext)
@@ -239,8 +348,27 @@ def episode(folder, shots, provider, report):
         wav=step(f'voice{i+1}','.wav',[s['narration'],s['voice'],profile],lambda _:request(os.environ['TTS_BASE'].rstrip('/')+'/',
                  dict(profile,text=s['narration'],text_language='zh')))
         seconds=wav_seconds(wav)
-        segments.append(step(f'shot{i+1}','.mp4',[img.name,wav.name,seconds],lambda p:ff('-loop','1','-framerate','24','-i',img,'-i',wav,
-                 '-vf','scale=512:768:force_original_aspect_ratio=increase,crop=512:768,setsar=1','-t',f'{seconds:.2f}','-threads','2','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-c:a','aac','-ar','32000','-ac','1',p)))
+        if motion:
+            # 让 H3 动起来：静帧 -> 动态片段。默认严格：H3 失败即整集失败（帧/配音已缓存，可重试）。
+            # H3_FALLBACK=1 才允许静帧降级，回退产物用单独的缓存键，之后严格模式不会误命中。
+            fallback=h3_fallback()
+            def produce_motion(p, img=img, sec=seconds, shot=s, fallback=fallback):
+                try:
+                    clip=h3_video(shot, img.read_bytes(), sec)
+                except Exception as e:
+                    if not fallback:
+                        raise ValueError(f'镜头{i+1} H3 生成失败（未启用 H3_FALLBACK，不降级静帧）: {str(e)[:120]}') from e
+                    fell_back.append(i+1)
+                    report(done, total, f'shot{i+1}-still-fallback:{str(e)[:60]}')
+                    return _still(p, img, wav, sec)
+                return _fit_clip(p, clip, wav, sec)
+            segments.append(step(f'shot{i+1}','.mp4',
+                                 [img.name,wav.name,seconds,'h3-fb' if fallback else 'h3',s.get('seed',''),
+                                  os.getenv('H3_MODEL',H3_UNET),os.getenv('H3_STEPS','6')],produce_motion))
+        else:
+            segments.append(step(f'shot{i+1}','.mp4',[img.name,wav.name,seconds],lambda p:ff('-loop','1','-framerate','24','-i',img,'-i',wav,
+                     '-vf','scale=512:768:force_original_aspect_ratio=increase,crop=512:768,setsar=1','-t',f'{seconds:.2f}','-threads','2','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-c:a','aac','-ar','32000','-ac','1',p)))
     listing=folder/'concat.txt'; listing.write_text(''.join(f"file '{p.name}'\n" for p in segments))
     final=step('episode','.mp4',[p.name for p in segments],lambda p:ff('-f','concat','-safe','1','-i',listing,'-c','copy','-movflags','+faststart',p))
-    report(total,total,'complete'); return final
+    report(total,total,('complete:h3-fallback' if fell_back else 'complete:h3') if motion else 'complete')
+    return final

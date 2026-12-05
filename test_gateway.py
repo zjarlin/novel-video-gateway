@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 import io
@@ -47,6 +48,38 @@ class WorkflowTest(unittest.TestCase):
             with patch.object(w,'request',return_value=wav) as tts:
                 final=w.episode(*args); self.assertTrue(final.exists()); self.assertEqual(tts.call_count,3); self.assertEqual(images.call_count,4)
                 self.assertEqual(w.episode(*args),final);self.assertEqual(tts.call_count,3)
+
+    def test_h3_frame_grid(self):
+        for sec, expected in ((3.0,124),(5.0,141),(8.0,209),(20.0,362)):
+            self.assertEqual(w.h3_frames(sec), expected, sec)
+        self.assertLessEqual(w.h3_frames(3.0), w.h3_frames(8.0))
+        self.assertEqual(w.h3_frames(6.0) % 17, 5)
+
+    def test_h3_failure_is_strict_by_default(self):
+        wav = tiny_wav()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(w,'local_frame',return_value=b'frame'),              patch.object(w,'request',return_value=wav),              patch.object(w,'h3_video',side_effect=ValueError('boom')),              patch.dict('os.environ',{'TTS_BASE':'test','H3_ENABLE':'1'},clear=False):
+            os.environ.pop('H3_FALLBACK',None)
+            args=(Path(tmp),w.storyboard('风起。雪落。天晴。日出。',{}),'local',lambda *a:None)
+            with self.assertRaises(ValueError) as ctx: w.episode(*args)
+            self.assertIn('H3_FALLBACK',str(ctx.exception))
+            self.assertFalse(list(Path(tmp).glob('shot*.mp4')))
+
+    def test_h3_fallback_is_opt_in_and_separately_cached(self):
+        wav = tiny_wav()
+        def fake_ff(*args):
+            Path(args[-1]).write_bytes(b'video')
+        with tempfile.TemporaryDirectory() as tmp, patch.object(w,'local_frame',return_value=b'frame'),              patch.object(w,'request',return_value=wav), patch.object(w,'ff',side_effect=fake_ff),              patch.object(w,'h3_video',side_effect=ValueError('boom')),              patch.dict('os.environ',{'TTS_BASE':'test','H3_ENABLE':'1','H3_FALLBACK':'1'},clear=False):
+            final=w.episode(Path(tmp),w.storyboard('风起。雪落。天晴。日出。',{}),'local',lambda *a:None)
+            self.assertTrue(final.exists())
+            self.assertTrue(list(Path(tmp).glob('shot*.mp4')))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(w,'local_frame',return_value=b'frame'),              patch.object(w,'request',return_value=wav),              patch.object(w,'h3_video',side_effect=RuntimeError('bad')),              patch.dict('os.environ',{'TTS_BASE':'test','H3_ENABLE':'1'},clear=False):
+            os.environ.pop('H3_FALLBACK',None)
+            with self.assertRaises(ValueError): w.episode(Path(tmp),w.storyboard('风起。雪落。天晴。日出。',{}),'local',lambda *a:None)
+
+    def test_h3_disabled_by_default(self):
+        with patch.dict('os.environ',{},clear=False):
+            os.environ.pop('H3_ENABLE',None)
+            self.assertFalse(w.h3_enabled())
 
     def test_empty_audio_rejected(self):
         with self.assertRaises(ValueError):

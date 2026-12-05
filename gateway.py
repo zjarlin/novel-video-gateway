@@ -236,7 +236,7 @@ class Handler(BaseHTTPRequestHandler):
                 '<title>分镜对照</title><style>body{background:#141817;color:#e8efe9;font:16px/1.5 system-ui,sans-serif;margin:0;padding:24px}'
                 'h1{font-size:24px}h2{font-size:17px;margin:28px 0 8px;color:#9fd8bd}.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}'
                 'figure{margin:0}img,video{width:100%;border-radius:4px;display:block;background:#000}figcaption{font-size:13px;color:#a8b4ad;padding-top:6px}'
-                'p{color:#a8b4ad}</style><h1>分镜对照</h1><p>同一段《三途志》序章，三种来源。GPT 走 2×2 联系表；本地模型按四条英文提示逐格生成。</p>'
+                'p{color:#a8b4ad}</style><h1>分镜对照</h1><p>旧的三组成片都是<b>静帧拼接（每格一张图定格到旁白结束），不是 H3 生成</b>。第一组是真 H3 图生视频的单镜头验证，可逐帧对比。</p>'
                 +body).encode(),'text/html; charset=utf-8')
         if path=='sweep' and method=='POST':
             return self.send(200,json.dumps(sweep(),ensure_ascii=False).encode(),'application/json')
