@@ -264,6 +264,24 @@ class WorkflowTest(unittest.TestCase):
             self.assertNotIn('多谢大家', shot['narration'])
         self.assertTrue(any('妖魔横行' in s['narration'] for s in shots))
 
+    def test_tone_marked_pinyin_is_restored_before_tts(self):
+        """Repost sites swap sensitive hanzi for tone-marked pinyin; TTS would read it as English.
+
+        Measured on ch7 of the sample novel: "唯有龙xìng最yín" and "刘伯伦生xìng豪爽" were
+        sent to TTS verbatim as the opening shots of the episode.
+        """
+        self.assertEqual(w.recover_pinyin('唯有龙xìng最yín。'), '唯有龙性最淫。')
+        self.assertEqual(w.recover_pinyin('刘伯伦生xìng豪爽'), '刘伯伦生性豪爽')
+        self.assertEqual(w.recover_pinyin('在yīn间地府，rì子艰难'), '在阴间地府，日子艰难')
+        self.assertEqual(w.recover_pinyin('完全dú lì的一篇故事'), '完全独立的一篇故事')
+        self.assertEqual(w.recover_pinyin('大殿zhōng yāng'), '大殿中央')
+        self.assertEqual(w.recover_pinyin('风sāo，地xué，刺jī'), '风骚，地穴，刺激')
+        self.assertEqual(w.recover_pinyin('吃的是sū脆的烤蝎子'), '吃的是酥脆的烤蝎子')
+        # 英文正文与已有的中文不得被改写
+        self.assertEqual(w.recover_pinyin('yes ok fine, natural light'), 'yes ok fine, natural light')
+        self.assertEqual(w.recover_pinyin('他笑眯眯的说道'), '他笑眯眯的说道')
+        self.assertEqual(w.recover_pinyin('是的，没有别的'), '是的，没有别的')
+
     def test_narration_text_prefers_sentence_then_clause_boundaries(self):
         long_one = '第一句话说完了。第二句话还没说完就超过限制了所以只能在这里截断它'
         out = w.narration_text([long_one], limit=14)

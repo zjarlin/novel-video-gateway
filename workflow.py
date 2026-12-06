@@ -60,6 +60,64 @@ def usable(sentence):
 NARRATION_MIN_CHARS = int(os.getenv('NOVEL_NARRATION_MIN', '34'))
 
 
+# 转载站常把敏感词写成带声调的拼音（龙xìng、生xìng、yīn间、rì子），TTS 会把它们
+# 当作英文音节念出来，字幕也是一串乱码。按上下文还原；只认带声调的写法，正常英文不受影响。
+# 有歧义的单字（娇/叫、妓/记、蜜/密）用相邻汉字做 bigram，避免把「是的」改成「侍的」。
+_PINYIN_FIX = [
+    (r'xì\s+ng', '性'), (r'chéng\s+rén', '成人'), (r'dú\s+lì', '独立'),
+    (r'zì\s+yóu', '自由'), (r'zhōng\s+yāng', '中央'),
+    ('zhongyāng', '中央'), ('zhōngyāng', '中央'), ('zìyou', '自由'),
+    ('míhún', '迷魂'), ('chéngrén', '成人'), ('tǐngtǐng', '挺挺'), ('yòuhuò', '诱惑'),
+    ('sèméngméng', '色蒙蒙'), ('dàngdàng', '荡荡'), ('mímí', '迷迷'), ('sèsè', '色色'),
+    ('chūnsè', '春色'), ('dìdū', '帝都'), ('nǎinǎi', '奶奶'), ('仈jiǔ', '八九'),
+    ('蛊huò', '蛊惑'), ('疑huò', '疑惑'),
+    ('风sāo', '风骚'), ('sāo动', '骚动'),
+    ('cāo纵', '操纵'), ('cāo控', '操控'), ('cāo心', '操心'),
+    ('地xué', '地穴'), ('太阳xué', '太阳穴'),
+    ('刺jī', '刺激'), ('jī动', '激动'),
+    ('贪yù', '贪欲'), ('保护yù', '保护欲'), ('头痛yù裂', '头痛欲裂'),
+    ('利yòu', '利诱'), ('随bō逐流', '随波逐流'), ('媳fù', '媳妇'), ('朱chún', '朱唇'),
+    ('jǐng惕', '警惕'), ('shì女', '侍女'), ('shì卫', '侍卫'), ('jì院', '妓院'),
+    ('甜mì', '甜蜜'), ('花mì', '花蜜'),
+    ('nǎi茶', '奶茶'), ('马nǎi', '马奶'), ('小nǎi猫', '小奶猫'),
+    ('钟rǔ石', '钟乳石'), ('rǔ沟', '乳沟'), ('sū脆', '酥脆'), ('sū麻', '酥麻'),
+    ('jiāo小', '娇小'), ('jiāo蛮', '娇蛮'), ('jiāo喝', '叫喝'),
+    # 单字已经是拼音、只留下相邻汉字做消歧：蠢蠢yù动、寡fù、tiǎn嘴唇、jiān笑、yòu人、
+    # bō光、自sī、kù脚、jǐng觉、歌jì、jiāo笑（2026-12-07 全书 379 章扫描后仅剩这些）。
+    ('yù动', '欲动'), ('fù鞭', '妇鞭'), ('tiǎn了', '舔了'), ('jiān笑', '奸笑'),
+    ('yòu人', '诱人'), ('bō光', '波光'), ('自sī', '自私'), ('kù脚', '裤脚'),
+    ('jǐng觉', '警觉'), ('歌jì', '歌妓'), ('jiāo笑', '娇笑'),
+    ('爱yù', '爱欲'), ('贵fù', '贵妇'), ('舔了tiǎn嘴唇', '舔了舔嘴唇'), ('民jiān', '民间'),
+    ('kù子', '裤子'), ('bō澜', '波澜'), ('窃窃sī语', '窃窃私语'), ('yòu饵', '诱饵'),
+    ('jǐng告', '警告'), ('娼jì', '娼妓'),
+    ('寡yù', '寡欲'), ('舔了tiǎn', '舔了舔'), ('行云jiān', '行云奸'), ('奔bō', '奔波'),
+    ('引yòu', '引诱'), ('kù带', '裤带'), ('jǐng示', '警示'),
+    # 还有一个「舔了tiǎn」：原文是「又舔了tiǎn嘴唇」，前面的替换已经吃掉了一个词，
+    # 剩下的这个只能靠更长的上下文；yù言又止、jiān贼同理。
+    ('tiǎn嘴唇', '舔嘴唇'), ('yù言又止', '欲言又止'), ('jiān贼', '奸贼'), ('舔了tiǎn', '舔了舔'),
+    ('情yù', '情欲'), ('三yù', '三欲'), ('yù修', '欲修'), ('风雨yù来', '风雨欲来'),
+    ('yīn', '阴'), ('rì', '日'), ('sè', '色'), ('xìng', '性'), ('jīng', '精'),
+    ('lù', '露'), ('hún', '魂'), ('shè', '射'), ('mō', '摸'), ('jī', '激'),
+    ('xué', '穴'), ('sāo', '骚'), ('cāo', '操'), ('tǐng', '挺'), ('chuáng', '床'),
+    ('cháo', '潮'), ('dàng', '荡'), ('mí', '迷'), ('tuǐ', '腿'), ('xiōng', '胸'),
+    ('huò', '惑'), ('chūn', '春'), ('chún', '唇'), ('yín', '淫'), ('méng', '蒙'),
+    ('dú', '独'), ('lì', '立'), ('liáo', '撩'), ('jiǔ', '九'), ('nèn', '嫩'), ('luǒ', '裸'),
+]
+_PINYIN_RE = re.compile('|'.join('(?:%s)' % k for k, _ in sorted(_PINYIN_FIX, key=lambda kv: -len(kv[0]))))
+# 键里可能有 `\s+` 这类正则片段，匹配到的文本里则可能是真空格：两边都去掉空白再比，
+# 拼音内部本来就不该有空格。
+_KEY_STRIP = re.compile(r'\\s[*+]|\s')
+def _pin_key(text):
+    return _KEY_STRIP.sub('', text)
+
+_PINYIN_MAP = {_pin_key(k): v for k, v in _PINYIN_FIX}
+
+
+def recover_pinyin(text):
+    """Restore tone-marked pinyin that pirate chapter dumps use in place of hanzi."""
+    return _PINYIN_RE.sub(lambda m: _PINYIN_MAP.get(_pin_key(m.group(0)), m.group(0)), text)
+
+
 def narration_text(block, limit=60):
     """One narrator line out of the shot's sentences, cut at a sentence end, not mid-word.
 
@@ -69,6 +127,7 @@ def narration_text(block, limit=60):
     the audio still ends somewhere that sounds deliberate.
     """
     text = re.sub(r'[（）()「」『』“”"“”]', '', ''.join(block)).strip(' ，,、;；:：')
+    text = recover_pinyin(text)
     if not text:
         return '画面渐暗。'
     if len(text) <= limit:
