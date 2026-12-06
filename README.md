@@ -49,30 +49,37 @@ abstract ink splatter. With prompts, the text model only needs the workspace id 
 never the novel body, so tool calls stay cheap. GPT mode works without prompts, but prompts also improve
 storyboard panel control.
 
-### Motion (H3 image-to-video)
+### Motion (MiniMax H3 image-to-video)
 
 By default every shot is a still image held for the narration length: the episode is a slideshow, **not**
 AI-generated motion. Set `H3_ENABLE=1` to turn each still into a real image-to-video clip with MiniMax H3
-on the same ComfyUI host before encoding. Variables:
+before encoding. Two interchangeable backends exist and are selected with `H3_BACKEND`:
 
-- `H3_ENABLE` (default off), `H3_MAX_SECONDS` (default 15). Narration is clamped to 124–362 frames on the
-  model's 17k+5 grid; narration longer than that is frozen on the last frame (`tpad clone`) to fit.
-- `H3_STEPS` (default 6 with the 4-step turbo LoRA), `H3_MODEL` to override the int8 pruned UNet.
-- `H3_WAIT_SECONDS` (default 3600) and `H3_BUSY_SECONDS` (default 2) bound the shared queue.
-- `COMFY_STYLE` overrides the local still style string (default is a photorealistic film-still style).
-  The style participates in the frame cache key, so changing it invalidates old frames/segments — use a new
-  `variant` instead of expecting the old cache to be reused.
-- `H3_FALLBACK` (default off). **A failing H3 shot fails the episode** and keeps its frame/voice cache for a
-  cheap retry; only `H3_FALLBACK=1` silently substitutes a still, and those segments use a separate cache
-  key plus a `complete:h3-fallback` stage so a later strict retry regenerates them.
-- Finished episodes report `stage=complete:h3` (pure H3) or `complete:h3-fallback` (some stills) instead of
-  the plain `complete` used by the slideshow path.
+- `tela` (default) — `tela-rocm`, the plain-PyTorch ROCm/DCU port (https://github.com/zjarlin/tela-rocm),
+  driven over its HTTP job API. Variables: `TELA_BASE` (default `http://127.0.0.1:8032`),
+  `TELA_WAIT_SECONDS` (default 3600), `TELA_CLEANUP` (default 1: `DELETE` each server-side job after the
+  mp4 is fetched), optional `TELA_START` (shell command that boots the service on demand),
+  `H3_BACKEND_STRICT=1` to fail instead of silently falling through to ComfyUI when tela is down.
+- `comfy` — the original ComfyUI graph on the same GPU host. Variables: `COMFY_BASE`, `COMFY_KEY`,
+  `H3_MODEL` (int8 pruned UNet), `H3_WAIT_SECONDS`, `H3_BUSY_SECONDS`, `COMFY_CFG`.
 
-Cost: 512×768 H3 on the shared K100 takes roughly **14–15 minutes per shot** (141 frames measured 871 s),
-so one four-shot episode is about an hour of GPU time and occupies the shared queue. H3 also redraws details
-(e.g. a strange star became a moon, snowflakes became fuzzy balls) — it animates the still, it does not
-preserve it pixel-perfectly.
+Common variables: `H3_ENABLE` (default off), `H3_MAX_SECONDS` (default 15), `H3_STEPS` (default 6 with the
+4-step turbo LoRA), `H3_FALLBACK` (default off). Narration is clamped to 124–362 frames on the model's
+17k+5 grid; narration longer than that is frozen on the last frame (`tpad clone`) to fit.
+`COMFY_STYLE` overrides the local still style string (default is a photorealistic film-still style);
+the style participates in the frame cache key, so changing it invalidates old frames/segments — use a new
+`variant` instead of expecting the old cache to be reused.
+**A failing H3 shot fails the episode** and keeps its frame/voice cache for a cheap retry; only
+`H3_FALLBACK=1` silently substitutes a still, and those segments use a separate cache key plus a
+`complete:h3-fallback` stage so a later strict retry regenerates them.
+Finished episodes report `stage=complete:h3` (pure H3) or `complete:h3-fallback` (some stills) instead of
+the plain `complete` used by the slideshow path.
 
+Cost on 1x Hygon K100_AI (42 GB free), 512x768, 6 steps, wall clock through the job API:
+124-frame text-to-video 190.7 s; 141-frame i2v 374.9 s including a 128 s cold DiT load. A 124-frame i2v
+run measured 485 s while another process was sharing the board, so treat 375 s as the clean number.
+That is roughly 3–7 minutes per shot instead of the 14–15 minutes the ComfyUI graph needed, and the
+tiled VAE decode removes the 16 px grid that used to make motion read as "frozen".
 Episode MP4s are a server-side cache, not archival storage. A sweep runs hourly (and on `POST /sweep`):
 finished jobs lose every intermediate frame/audio/segment, only the newest `NOVEL_KEEP_VARIANTS` (default 1)
 MP4 per (book, episode, provider) is kept, and MP4s older than `NOVEL_KEEP_DAYS` (default 7) are deleted with

@@ -237,8 +237,76 @@ def h3_fallback():
     return os.getenv('H3_FALLBACK', '').lower() in ('1', 'true', 'yes')
 
 
+
+TELA_BASE = os.getenv('TELA_BASE', 'http://127.0.0.1:8032')
+TELA_START = os.getenv('TELA_START', '')          # shell command that launches `tela-rocm serve`
+TELA_HEALTH_TIMEOUT = int(os.getenv('TELA_HEALTH_TIMEOUT', '600'))
+
+
+def tela_ready(wait=True):
+    """True when the tela job API answers /health; with TELA_START, boot it once and wait."""
+    import urllib.error
+    deadline = time.time() + TELA_HEALTH_TIMEOUT
+    started = False
+    while True:
+        try:
+            with urllib.request.urlopen(TELA_BASE + '/health', timeout=5) as r:
+                return json.loads(r.read()).get('ok', False)
+        except Exception:
+            if not wait or time.time() > deadline:
+                return False
+        if TELA_START and not started:
+            subprocess.Popen(TELA_START, shell=True)
+            started = True
+        time.sleep(2)
+
+
+def tela_h3_video(image, prompt, width, height, length, seed, steps):
+    """POST a first-frame i2v job, poll it, return the mp4 bytes."""
+    boundary = '----tela' + digest([len(image), prompt])[:16]
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="frame.png"\r\n'
+            f'Content-Type: image/png\r\n\r\n').encode() + image + b'\r\n'
+    for k, v in (('prompt', prompt), ('width', width), ('height', height),
+                 ('frames', length), ('seed', seed), ('steps', steps)):
+        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n').encode()
+    body += f'--{boundary}--\r\n'.encode()
+    req = urllib.request.Request(TELA_BASE + '/v1/videos/i2v', body,
+                                 {'Content-Type': 'multipart/form-data; boundary=' + boundary})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        job = json.loads(r.read())['id']
+    deadline = time.time() + float(os.getenv('TELA_WAIT_SECONDS', '3600'))
+    while time.time() < deadline:
+        with urllib.request.urlopen(TELA_BASE + '/v1/videos/' + job, timeout=30) as r:
+            st = json.loads(r.read())
+        if st['status'] == 'error':
+            raise ValueError('tela 渲染失败：' + str(st.get('error')))
+        if st['status'] == 'done':
+            with urllib.request.urlopen(TELA_BASE + st['files']['video'], timeout=300) as r:
+                clip = r.read()
+            if os.getenv('TELA_CLEANUP', '1') == '1':
+                try:
+                    urllib.request.urlopen(urllib.request.Request(
+                        TELA_BASE + '/v1/videos/' + job, method='DELETE'), timeout=30).read()
+                except Exception:
+                    pass
+            return clip
+        time.sleep(5)
+    raise TimeoutError('tela 渲染超时（TELA_WAIT_SECONDS）')
+
+
 def h3_video(shot, image, seconds):
     """用 H3 图生视频把静帧变成带运动的片段，返回 mp4 字节。失败由 episode 决定是否降级。"""
+    if os.getenv('H3_BACKEND', 'tela').lower() == 'tela':
+        if not tela_ready(wait=True):
+            if os.getenv('H3_BACKEND_STRICT', '0') == '1':
+                raise RuntimeError('tela 后端不可用（TELA_BASE=%s）' % TELA_BASE)
+        else:
+            seconds = min(float(seconds), float(os.getenv('H3_MAX_SECONDS', '15')))
+            # image is PNG bytes, so it can never go through json.dumps; hash it separately
+            seed = shot.get('seed') or hashlib.sha256(image).hexdigest()[:8]
+            return tela_h3_video(image, frame_prompt(shot) + MOTION_SUFFIX, 512, 768,
+                                 h3_frames(seconds), int(seed, 16),
+                                 int(os.getenv('H3_STEPS', '6')))
     base, key = os.environ['COMFY_BASE'].rstrip('/'), os.environ['COMFY_KEY']
     name = 'novel-' + hashlib.sha256(image).hexdigest()[:20] + '.png'
     multipart_upload(name, image, base, key)
