@@ -247,6 +247,23 @@ class WorkflowTest(unittest.TestCase):
         self.assertTrue(any(s['narration'].startswith('但那是刚才') for s in shots),
                         'the anchor sentence must stay at the head of its shot')
 
+    def test_author_sign_off_at_the_end_of_a_chapter_is_not_narration(self):
+        """The last line of a chapter is often "（一更完毕…书评区留言，多谢大家）".
+
+        None of the old META words matched it, so it was read aloud as the closing shot of
+        several episodes (measured on 2026-12-07, ch7 of the sample novel).
+        """
+        body = ('这是一个妖魔横行的乱世，人们对此早已习以为常。'
+                '刘伯伦点了点头，然后苦笑道：“可能是吧。”'
+                '（一更完毕，大家多多支持，另现在大家看到的只是初稿，'
+                '欢迎大家踊跃在书评区留言，多谢大家。）')
+        shots = w.storyboard(body, {})
+        for shot in shots:
+            self.assertNotIn('更完毕', shot['narration'])
+            self.assertNotIn('书评区', shot['narration'])
+            self.assertNotIn('多谢大家', shot['narration'])
+        self.assertTrue(any('妖魔横行' in s['narration'] for s in shots))
+
     def test_narration_text_prefers_sentence_then_clause_boundaries(self):
         long_one = '第一句话说完了。第二句话还没说完就超过限制了所以只能在这里截断它'
         out = w.narration_text([long_one], limit=14)
