@@ -487,6 +487,24 @@ def _fit_clip(path, raw, wav, seconds):
     return path
 
 
+def h3_raw_recipe(image_name, shot, fallback, seconds, prompt_text):
+    """Everything that changes the pixels of the raw H3 clip, and nothing else.
+
+    This is the raw clip's cache key. The old spelling was ``digest(recipe[:-4])``, a
+    negative slice of the segment recipe: when e73d818 appended the prompt to that list the
+    slice silently stopped covering the render tag, the model, the steps and the prompt, so
+    bumping H3_RENDER_TAG re-fitted the stale clip instead of re-rendering it. Naming the
+    inputs explicitly is the fix; keep this list append-only and never reorder it.
+
+    ``seconds`` only enters through the 17k+5 frame grid: two voice timings that ask for the
+    same frame count render the same clip, so they may share it.
+    """
+    return [image_name, 'h3-fb' if fallback else 'h3', shot.get('seed',''),
+            os.getenv('H3_BACKEND','tela'), os.getenv('H3_RENDER_TAG','tiled-vae-1'),
+            os.getenv('H3_MODEL',H3_UNET), os.getenv('H3_STEPS','6'),
+            h3_frames(seconds), prompt_text]
+
+
 def episode(folder, shots, provider, report):
     folder.mkdir(parents=True,exist_ok=True)
     done=0
@@ -531,12 +549,18 @@ def episode(folder, shots, provider, report):
             # The exact text sent to H3 belongs in the key: img.name only carries the still
             # prompt, so editing MOTION_SUFFIX used to be a silent no-op (old segments won).
             prompt_text=frame_prompt(s)+motion_suffix(s)
+            # This list is the segment file name and it is frozen: reordering or adding an
+            # element renames every shot on disk and re-renders episodes that are already
+            # paid for. Do not touch it; new render inputs go into h3_raw_recipe() instead.
             recipe=[img.name,wav.name,seconds,'h3-fb' if fallback else 'h3',s.get('seed',''),
                     os.getenv('H3_BACKEND','tela'),os.getenv('H3_RENDER_TAG','tiled-vae-1'),
                     os.getenv('H3_MODEL',H3_UNET),os.getenv('H3_STEPS','6'),prompt_text]
-            # The raw clip has its own key: it must survive a failed fit, and it must not be
-            # bound to the segment's name (the fit also depends on the voice timing).
-            raw=folder/(f'h3raw{i+1}-'+digest(recipe[:-4])[:24]+'.mp4')
+            # The raw clip has its own key, and that key must hold *every* input that changes
+            # the pixels -- render tag, model, steps, prompt, frame count -- because a retry
+            # asks "may I reuse the bytes on disk?". It must not hold the voice or its timing:
+            # re-dubbing a shot never needs another 35 minutes of DCU time.
+            render=h3_raw_recipe(img.name,s,fallback,seconds,prompt_text)
+            raw=folder/(f'h3raw{i+1}-'+digest(render)[:24]+'.mp4')
 
             def produce_motion(p, img=img, sec=seconds, shot=s, fallback=fallback, raw=raw):
                 # tela deletes its copy as soon as we download (TELA_CLEANUP=1), so the bytes

@@ -71,6 +71,43 @@ class WorkflowTest(unittest.TestCase):
         self.assertLessEqual(w.h3_frames(3.0), w.h3_frames(8.0))
         self.assertEqual(w.h3_frames(6.0) % 17, 5)
 
+    def test_raw_clip_key_covers_every_render_input(self):
+        """h3raw-* is the "may I reuse the bytes on disk?" key, so it must move with anything
+        that changes the pixels -- and must not move with the voice timing.
+
+        Regression: e73d818 appended the prompt to the segment recipe and the raw key was
+        ``digest(recipe[:-4])``, so it silently stopped covering the prompt, the render tag,
+        the model and the steps. Bumping H3_RENDER_TAG then re-fitted the stale clip instead
+        of re-rendering it.
+        """
+        shot = {'prompt': 'wide', 'seed': 'ab12'}
+        base = dict(image_name='frame1-aa.png', shot=shot, fallback=False, seconds=5.0,
+                    prompt_text='wide; strong clear motion')
+        keys = {}
+
+        def raw(**over):
+            with patch.dict('os.environ', {'H3_RENDER_TAG': 'tiled-vae-1', 'H3_BACKEND': 'tela'}, clear=False):
+                return w.digest(w.h3_raw_recipe(**{**base, **over}))
+
+        keys['base'] = raw()
+        keys['prompt'] = raw(prompt_text='wide; the river floods the street')
+        with patch.dict('os.environ', {'H3_RENDER_TAG': 'tiled-vae-2'}):
+            keys['tag'] = w.digest(w.h3_raw_recipe(**base))
+        with patch.dict('os.environ', {'H3_STEPS': '8'}):
+            keys['steps'] = w.digest(w.h3_raw_recipe(**base))
+        with patch.dict('os.environ', {'H3_BACKEND': 'comfy'}):
+            keys['backend'] = w.digest(w.h3_raw_recipe(**base))
+        keys['seed'] = raw(shot={**shot, 'seed': 'cd34'})
+        keys['frame'] = raw(image_name='frame2-aa.png')
+        keys['fallback'] = raw(fallback=True)
+
+        for name in ('prompt', 'tag', 'steps', 'backend', 'seed', 'frame', 'fallback'):
+            self.assertNotEqual(keys['base'], keys[name], f'{name} must invalidate the raw clip')
+
+        # A voice change that asks for the same 17k+5 frame count is the same render.
+        self.assertEqual(keys['base'], raw(seconds=5.2))
+        self.assertNotEqual(keys['base'], raw(seconds=9.0))
+
     def test_tela_i2v_seed_survives_binary_frame(self):
         """PNG bytes are not JSON-serialisable; the seed must be derived without json.dumps."""
         import hashlib
