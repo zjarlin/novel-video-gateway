@@ -54,20 +54,58 @@ def usable(sentence):
     return bool(text) and bool(re.search(r'[\u4e00-\u9fff]', text)) and not META.search(text)
 
 
+NARRATION_MIN_CHARS = int(os.getenv('NOVEL_NARRATION_MIN', '34'))
+
+
+def narration_text(block, limit=60):
+    """One narrator line out of the shot's sentences, cut at a sentence end, not mid-word.
+
+    A bare ``[:60]`` used to slice through the middle of a clause ("百两黄金那得卖多少年奴"),
+    which TTS reads as a truncated word and the subtitles show as a broken line. Keep whole
+    sentences up to the limit; if a single sentence is longer than that, cut it at a comma so
+    the audio still ends somewhere that sounds deliberate.
+    """
+    text = re.sub(r'[（）()「」『』“”"“”]', '', ''.join(block)).strip(' ，,、;；:：')
+    if not text:
+        return '画面渐暗。'
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    floor = max(1, limit // 3)
+    cut = max(head.rfind(ch) for ch in '。！？!?')
+    if cut >= floor:
+        return head[:cut + 1]
+    cut = max(head.rfind(ch) for ch in '，,、；;')
+    if cut >= floor:
+        return head[:cut]
+    return head
+
+
 def storyboard(body, cast):
     # 只取含中文的完整句，剔除作者的话、求票、站点广告等元信息，避免污染配音与画面
     sentences = [t for s in re.findall(r'[^。！？!?\n]+[。！？!?]?[”」』]?', body) if usable(s) for t in [s.strip()]]
     if not sentences:
         raise ValueError('章节无正文')
+    # 四格按句号均匀取点，但单句往往只有六七个字（「但那是刚才。」）：照抄会让一格只有
+    # 2 秒旁白，而 H3 一镜最少 124 帧（5 秒），等于白烧一镜。取样句后继续往后收句，
+    # 直到旁白够 NARRATION_MIN_CHARS 字或碰到下一格，保证每格讲得完一件事。
     names = [n for n in (clean_name(w) for w in NAME_VERB.findall(body)) if n]
     people = {**{n:{} for n in names}, **cast}
+    anchors = [i * (len(sentences)-1) // 3 for i in range(4)] + [len(sentences)]
     shots = []
+    pos = 0                      # where the previous shot stopped: shots must not overlap
     for i in range(4):
-        j = i * (len(sentences)-1) // 3
-        scene = sentences[j][:180]
+        j, stop = max(anchors[i], pos), anchors[i+1]
+        j = min(j, len(sentences)-1)
+        block = [sentences[j]]
+        k = j + 1
+        while k < len(sentences) and (k < stop or len(''.join(block)) < NARRATION_MIN_CHARS):
+            block.append(sentences[k]); k += 1
+        pos = k
+        scene = ''.join(block)[:180]
         roles = [n for n,p in people.items() if any(a in scene for a in [n,*p.get('aliases',[])])]
         speaker = next((n for n in roles if re.search(re.escape(n)+r'.{0,4}(?:问|答|说|道)[：:，,]?\s*[“「]', scene)), None)
-        spoken = re.sub(r'[（）()「」『』“”"“”]', '', scene).strip(' ，,、;；:：')[:60].strip() or '画面渐暗。'
+        spoken = narration_text(block)
         shots.append(dict(scene=scene, narration=spoken, cast=roles,
                           appearance=[people[n].get('appearance','') for n in roles],
                           voice=people.get(speaker,{}).get('voice','narrator')))

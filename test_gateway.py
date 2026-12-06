@@ -229,6 +229,33 @@ class WorkflowTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.wav_bytes(b'RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x00\x7d\x00\x00\x00\xfa\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00')
 
+    def test_narration_is_whole_sentences_not_a_slice(self):
+        """A 6-char sentence made a 2-second shot; a bare [:60] cut mid-clause.
+
+        Both H3's floor (124 frames = 5 s) and the TTS cadence assume a shot carries a
+        complete thought, so storyboard() grows a short sample up to NARRATION_MIN_CHARS
+        and narration_text() only cuts on sentence or clause boundaries.
+        """
+        body = ('但那是刚才。' + '就在乔子目做出了官钱许诺后，甄有义心中这才真的动摇了，'
+                '他心里想到，百两黄金那得卖多少年奴隶，我实在心太善了。'
+                '那男婴十分健壮，大声的哭着，身体四肢与凡人一般无二！')
+        shots = w.storyboard(body, {})
+        for shot in shots:
+            self.assertGreaterEqual(len(shot['narration']), 20, shot['narration'])
+        self.assertFalse(any(s['narration'].endswith('奴') for s in shots),
+                         'a cut must not land in the middle of a word')
+        self.assertTrue(any(s['narration'].startswith('但那是刚才') for s in shots),
+                        'the anchor sentence must stay at the head of its shot')
+
+    def test_narration_text_prefers_sentence_then_clause_boundaries(self):
+        long_one = '第一句话说完了。第二句话还没说完就超过限制了所以只能在这里截断它'
+        out = w.narration_text([long_one], limit=14)
+        self.assertEqual(out, '第一句话说完了。')
+        out2 = w.narration_text(['甲乙丙丁，戊己庚辛壬癸，子丑寅卯辰巳午未'], limit=10)
+        self.assertEqual(out2, '甲乙丙丁')
+        self.assertEqual(w.narration_text(['就是。'], limit=60), '就是。')
+        self.assertEqual(w.narration_text(['  '], limit=60), '画面渐暗。')
+
     def test_dialogue_is_not_punctuation(self):
         shots=w.storyboard('乔子目说道：“此怪名为如是。”（全场寂静）',{})
         self.assertTrue(all('乔子目' in s['narration'] or '如是' in s['narration'] or '寂静' in s['narration'] for s in shots))
