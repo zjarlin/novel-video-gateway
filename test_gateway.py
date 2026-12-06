@@ -55,6 +55,24 @@ class WorkflowTest(unittest.TestCase):
         self.assertLessEqual(w.h3_frames(3.0), w.h3_frames(8.0))
         self.assertEqual(w.h3_frames(6.0) % 17, 5)
 
+    def test_tela_i2v_seed_survives_binary_frame(self):
+        """PNG bytes are not JSON-serialisable; the seed must be derived without json.dumps."""
+        import hashlib
+        seen = {}
+
+        def fake_tela(image, prompt, width, height, frames, seed, steps):
+            seen.update(seed=seed, frames=frames, bytes=len(image))
+            return b'mp4'
+
+        with patch.object(w, 'tela_ready', return_value=True), \
+             patch.object(w, 'tela_h3_video', side_effect=fake_tela), \
+             patch.dict('os.environ', {'H3_BACKEND': 'tela'}, clear=False):
+            shot = {'scene': 'snow', 'narration': 'x', 'prompt': 'wide', 'seed': ''}
+            self.assertEqual(w.h3_video(shot, b'\x89PNG\r\n', 5.0), b'mp4')
+        self.assertEqual(seen['bytes'], 6)
+        self.assertEqual(seen['frames'], w.h3_frames(5.0))
+        self.assertEqual(seen['seed'], int(hashlib.sha256(b'\x89PNG\r\n').hexdigest()[:8], 16))
+
     def test_h3_failure_is_strict_by_default(self):
         wav = tiny_wav()
         with tempfile.TemporaryDirectory() as tmp, patch.object(w,'local_frame',return_value=b'frame'),              patch.object(w,'request',return_value=wav),              patch.object(w,'h3_video',side_effect=ValueError('boom')),              patch.dict('os.environ',{'TTS_BASE':'test','H3_ENABLE':'1'},clear=False):

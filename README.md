@@ -68,6 +68,28 @@ Common variables: `H3_ENABLE` (default off), `H3_MAX_SECONDS` (default 15), `H3_
 `H3_RENDER_TAG` (default `tiled-vae-1`) is part of the segment cache key; bump it after changing the
 decode path so an existing episode regenerates instead of reusing segments built by the old renderer. Narration is clamped to 124–362 frames on the model's
 17k+5 grid; narration longer than that is frozen on the last frame (`tpad clone`) to fit.
+
+**Budget on the DCU.** A shot's length follows its narration, so the 60-character narration cap the
+planner uses lands at 311 frames — and 311 frames is about **35 minutes** end to end on the K100_AI
+(123 s DiT reload, ~1800 s for the 6 steps, ~197 s for the tiled VAE decode), against ~103 s for
+124 frames. `TELA_WAIT_SECONDS` must therefore be well above one hour (7200 is the current setting);
+the default 3600 will kill a shot that is already decoding. A four-shot episode costs roughly two
+hours, and `H3_MAX_SECONDS` only bounds the *upper* end.
+
+**A dead render poisons the board.** After an OOM or timeout that unwinds mid-forward, tela can keep
+~10.3 GiB in `kfd` while reporting `allocated 0.0`; `POST /v1/unload` returns `unloaded: true` but does
+not release it, so every following shot OOMs. Check free VRAM before a batch and restart the unit if it
+is not ~41 GiB:
+
+```bash
+docker exec -i mmh3 env HIP_VISIBLE_DEVICES=0 python -c \
+  'import torch; f,t=torch.cuda.mem_get_info(); print(f/2**30)'
+systemctl restart tela-rocm        # only when the number is low
+```
+
+**QC the finished episode** with `deploy/film_metrics.py` (duplicate-frame hashes, mean |Δy|, lag-17
+autocorrelation). It reproduces the reference numbers in tela-rocm's `docs/BENCHMARKS.md`; run it
+before publishing, since a silent fallback to stills or a stale segment both show up immediately.
 `COMFY_STYLE` overrides the local still style string (default is a photorealistic film-still style);
 the style participates in the frame cache key, so changing it invalidates old frames/segments — use a new
 `variant` instead of expecting the old cache to be reused.
