@@ -370,3 +370,37 @@ curl -sS -X POST "$TELA_BASE/v1/unload"
 | 磁盘写满、渲染失败 | `df -h /`、`docker system df` | 只删无容器引用的镜像；清 `/mmh3/out/tela` 里失败 job 的残留 |
 | 网关重启后整集从头再来 | 是否跑在内容寻址之前的老版本 | 升级网关；现在重启只 attach |
 | 成片 404 | sweep 过了 `NOVEL_KEEP_DAYS`，或换了 variant 后旧的被清 | 重新 advance（会重渲），或从备份取 |
+
+## 10. 队列续跑与交接（会话中断后从这里继续）
+
+**唯一真源是 `queue.sqlite`，不是文档、不是聊天记录。** 新会话接手时先跑这两条，再决定做什么：
+
+```sh
+# 1) 每集到哪了（num 是 novel_advance 的 episode，不是章节号）
+ssh root@okm182 'python3 - <<PY'
+import sqlite3
+db=sqlite3.connect("/var/lib/private/novel-video-gateway/queue.sqlite")
+for r in db.execute("select num,id,state,done,total,stage,substr(error,1,60) from jobs where state!=\"failed\" order by num,rowid"):
+    print(r)
+PY'
+
+# 2) 已排到第几集：取 max(num)，下一集从它 +1 开始写提示词
+```
+
+规则：
+
+- **不要因为「排队太多」重排已 queued 的集**。只有 storyboard/旁白/提示词真的变了才重排，并把旧 job 显式标成
+  `state='failed', error='superseded: <原因>'`（见 §3.2.2）；否则同一集会有两条 job，日志和成片都会打架。
+- **重启网关不会丢进度**：running 的集会被置回 queued，但 tela 的任务 id 是内容寻址的，重新走到同一个镜头时
+  会 attach 到正在渲的任务（2026-12-07 多次实测），不会重烧 DCU 时间。重启只影响当前 HTTP 轮询。
+- **`sweep` 每小时在队列空闲时跑一次**，会删掉已完成集的中间产物（`shot*/h3raw*/frame*/voice*`）。要留证据就把
+  `watch_jobs.sh` 挂上（见 §6）；成片文件名在 `jobs.file`，按它拷，不要按 `episode-*.mp4` 通配（目录里可能有旧变体）。
+- **提示词一次只写四格**，跟 `storyboard()` 的四格一一对应；先跑 `plan_ep.py <num>` 看每格旁白和帧数，
+  旁白 < 124 帧就是白烧一镜（§3.2.1）。
+- 每集入手前核对三件事：`H3_BACKEND_STRICT=1`（否则静默回落 ComfyUI）、`curl 127.0.0.1:8032/health` 的 `busy`、
+  `df -h /` 至少留 10 GB（一个镜头产物 3–8 MB，一集 ≤40 MB，但失败重试会留残片）。
+
+**验证一次「真的在跑 H3」而不是回落：** 任务期间 `docker exec mmh3 ls -l /mmh3/out/tela/<job>/`，
+早期只有 `condition.png`，中期出现 `video.mp4` 即完成；网关侧 `stage` 会带 `dY=`，回落产物会写成
+`complete:h3-fallback`（默认不启用）。
+
