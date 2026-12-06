@@ -64,7 +64,9 @@ before encoding. Two interchangeable backends exist and are selected with `H3_BA
   `H3_MODEL` (int8 pruned UNet), `H3_WAIT_SECONDS`, `H3_BUSY_SECONDS`, `COMFY_CFG`.
 
 Common variables: `H3_ENABLE` (default off), `H3_MAX_SECONDS` (default 15), `H3_STEPS` (default 6 with the
-4-step turbo LoRA), `H3_FALLBACK` (default off). Narration is clamped to 124–362 frames on the model's
+4-step turbo LoRA), `H3_FALLBACK` (default off).
+`H3_RENDER_TAG` (default `tiled-vae-1`) is part of the segment cache key; bump it after changing the
+decode path so an existing episode regenerates instead of reusing segments built by the old renderer. Narration is clamped to 124–362 frames on the model's
 17k+5 grid; narration longer than that is frozen on the last frame (`tpad clone`) to fit.
 `COMFY_STYLE` overrides the local still style string (default is a photorealistic film-still style);
 the style participates in the frame cache key, so changing it invalidates old frames/segments — use a new

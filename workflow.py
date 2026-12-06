@@ -441,8 +441,12 @@ def episode(folder, shots, provider, report):
                     report(done, total, f'shot{i+1}-still-fallback:{str(e)[:60]}')
                     return _still(p, img, wav, sec)
                 return _fit_clip(p, clip, wav, sec)
+            # The backend belongs in the cache key: a tela clip and a ComfyUI clip for the same
+            # frame/voice are different renders. H3_RENDER_TAG bumps every time the decode path
+            # changes, so a fixed-episode retry cannot silently reuse pre-fix segments.
             segments.append(step(f'shot{i+1}','.mp4',
                                  [img.name,wav.name,seconds,'h3-fb' if fallback else 'h3',s.get('seed',''),
+                                  os.getenv('H3_BACKEND','tela'),os.getenv('H3_RENDER_TAG','tiled-vae-1'),
                                   os.getenv('H3_MODEL',H3_UNET),os.getenv('H3_STEPS','6')],produce_motion))
         else:
             segments.append(step(f'shot{i+1}','.mp4',[img.name,wav.name,seconds],lambda p:ff('-loop','1','-framerate','24','-i',img,'-i',wav,
