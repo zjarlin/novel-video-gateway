@@ -418,17 +418,18 @@ def _still(path, img, wav, seconds):
     return path
 
 
-def _fit_clip(path, clip, wav, seconds):
-    """H3 原始片段按旁白时长裁/循环到对齐，再换成本地旁白音轨。"""
-    folder = path.parent
-    raw = folder / (path.stem + '.h3.mp4')
-    raw.write_bytes(clip)
+def _fit_clip(path, raw, wav, seconds):
+    """H3 原始片段按旁白时长裁/循环到对齐，再换成本地旁白音轨。
+
+    `raw` 是取回来的原始片段，**不删**：tela 取回后立刻删掉服务端副本（TELA_CLEANUP），
+    所以这一步之后再失败，磁盘上这份是唯一的拷贝。片段名由缓存键决定，重试时直接连到
+    同一份，不会再花一次 GPU 时间。
+    """
     ff('-i',raw,'-i',wav,'-filter_complex',
        '[0:v]scale=512:768:force_original_aspect_ratio=increase,crop=512:768,setsar=1,fps=24,'
        'tpad=stop_mode=clone:stop_duration=30[v]',
        '-map','[v]','-map','1:a','-t',f'{seconds:.2f}','-threads','2','-c:v','libx264','-preset','veryfast',
        '-pix_fmt','yuv420p','-c:a','aac','-ar','32000','-ac','1',path)
-    raw.unlink(missing_ok=True)
     return path
 
 
@@ -470,23 +471,33 @@ def episode(folder, shots, provider, report):
             # 让 H3 动起来：静帧 -> 动态片段。默认严格：H3 失败即整集失败（帧/配音已缓存，可重试）。
             # H3_FALLBACK=1 才允许静帧降级，回退产物用单独的缓存键，之后严格模式不会误命中。
             fallback=h3_fallback()
-            def produce_motion(p, img=img, sec=seconds, shot=s, fallback=fallback):
+            # The backend belongs in the cache key: a tela clip and a ComfyUI clip for the same
+            # frame/voice are different renders. H3_RENDER_TAG bumps every time the decode path
+            # changes, so a fixed-episode retry cannot silently reuse pre-fix segments.
+            recipe=[img.name,wav.name,seconds,'h3-fb' if fallback else 'h3',s.get('seed',''),
+                    os.getenv('H3_BACKEND','tela'),os.getenv('H3_RENDER_TAG','tiled-vae-1'),
+                    os.getenv('H3_MODEL',H3_UNET),os.getenv('H3_STEPS','6')]
+            # The raw clip has its own key: it must survive a failed fit, and it must not be
+            # bound to the segment's name (the fit also depends on the voice timing).
+            raw=folder/(f'h3raw{i+1}-'+digest(recipe[:-2])[:24]+'.mp4')
+
+            def produce_motion(p, img=img, sec=seconds, shot=s, fallback=fallback, raw=raw):
+                # tela deletes its copy as soon as we download (TELA_CLEANUP=1), so the bytes
+                # written here are the only copy. Never let a later ffmpeg failure or a restart
+                # send us back to the DCU for another 35 minutes.
                 try:
-                    clip=h3_video(shot, img.read_bytes(), sec)
+                    if not raw.exists():
+                        tmp=raw.with_suffix('.partial.mp4')
+                        tmp.write_bytes(h3_video(shot, img.read_bytes(), sec))
+                        tmp.replace(raw)
                 except Exception as e:
                     if not fallback:
                         raise ValueError(f'镜头{i+1} H3 生成失败（未启用 H3_FALLBACK，不降级静帧）: {str(e)[:120]}') from e
                     fell_back.append(i+1)
                     report(done, total, f'shot{i+1}-still-fallback:{str(e)[:60]}')
                     return _still(p, img, wav, sec)
-                return _fit_clip(p, clip, wav, sec)
-            # The backend belongs in the cache key: a tela clip and a ComfyUI clip for the same
-            # frame/voice are different renders. H3_RENDER_TAG bumps every time the decode path
-            # changes, so a fixed-episode retry cannot silently reuse pre-fix segments.
-            segments.append(step(f'shot{i+1}','.mp4',
-                                 [img.name,wav.name,seconds,'h3-fb' if fallback else 'h3',s.get('seed',''),
-                                  os.getenv('H3_BACKEND','tela'),os.getenv('H3_RENDER_TAG','tiled-vae-1'),
-                                  os.getenv('H3_MODEL',H3_UNET),os.getenv('H3_STEPS','6')],produce_motion))
+                return _fit_clip(p, raw, wav, sec)
+            segments.append(step(f'shot{i+1}','.mp4',recipe,produce_motion))
         else:
             segments.append(step(f'shot{i+1}','.mp4',[img.name,wav.name,seconds],lambda p:ff('-loop','1','-framerate','24','-i',img,'-i',wav,
                      '-vf','scale=512:768:force_original_aspect_ratio=increase,crop=512:768,setsar=1','-t',f'{seconds:.2f}','-threads','2','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-c:a','aac','-ar','32000','-ac','1',p)))
