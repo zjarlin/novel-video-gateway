@@ -641,6 +641,39 @@ DOC_BASELINES = {
 }
 
 
+def motion_energy_at(scan, lag):
+    for x in scan:
+        if x["lag"] == lag:
+            return x["motion_energy"]
+    return None
+
+
+def period_peak(scan, min_lag=8, margin=0.05, min_value=0.6):
+    """Return the lag of a credible repeating pattern, or None.
+
+    A 2D-sampled luma series alternates odd/even lags (measured on ep4 shot1: lag 1 = 0.67,
+    2 = 0.88, 3 = 0.59, 4 = 0.87, ... 17 = 0.28, 18 = 0.51), so "the biggest value in the
+    scan" is almost always a parity artifact. A real repeat must be a local maximum against
+    *same-parity* neighbours two lags away, at a lag a viewer could see repeating (>= 8), and
+    by a margin that is not noise.
+    """
+    vals = [x for x in scan if x.get("motion_energy") is not None]
+    cand = [x for x in vals if x["lag"] >= min_lag]
+    if not cand:
+        return None
+    best = max(cand, key=lambda x: x["motion_energy"])
+    neighbours = [x["motion_energy"] for x in vals
+                  if abs(x["lag"] - best["lag"]) == 2]
+    if len(neighbours) < 2:
+        return None
+    if best["motion_energy"] < min_value:
+        # A "peak" at 0.23 that happens to exceed its neighbours by noise is not a repeat.
+        return None
+    if best["motion_energy"] > max(neighbours) + margin:
+        return best["lag"]
+    return None
+
+
 def assess(metrics):
     """Return (problems, notes). Problems are things a producer must look at;
     notes are informative fingerprints that are not necessarily defects."""
@@ -699,16 +732,21 @@ def assess(metrics):
 
     v = ac.get("motion_energy")
     if v is not None and mean_d >= 0.5:
-        if 0.70 <= v <= 0.92:
-            notes.append("period-%d(ac=%.3f; one VAE temporal chunk)" % (ac["lag"], v))
-        elif v > 0.92:
-            notes.append("strong-period-%d(ac=%.3f; near-looping)" % (ac["lag"], v))
-    if metrics.get("scan"):
-        vals = [x for x in metrics["scan"] if x["motion_energy"] is not None]
-        if vals:
-            best = max(vals, key=lambda x: x["motion_energy"])
-            if best["lag"] != ac["lag"] and best["motion_energy"] > 0.6 and mean_d >= 0.5:
-                notes.append("period-peak-at-%d(ac=%.3f)" % (best["lag"], best["motion_energy"]))
+        lag = ac["lag"]
+        scan = metrics.get("scan") or []
+        scan_peak = period_peak(scan, lag)
+        # No --scan means no evidence either way: say nothing rather than guess.
+        is_peak = bool(scan) and scan_peak is not None and scan_peak == lag
+        if is_peak and 0.70 <= v <= 0.92:
+            notes.append("period-%d(ac=%.3f; a local peak, one VAE temporal chunk)" % (lag, v))
+        elif is_peak and v > 0.92:
+            notes.append("strong-period-%d(ac=%.3f; near-looping)" % (lag, v))
+        elif scan_peak is not None and scan_peak != lag:
+            notes.append("period-peak-at-%d(ac=%.3f)" % (
+                scan_peak, motion_energy_at(scan, scan_peak)))
+        elif v > 0.60:
+            notes.append("slow-swing(ac%d=%.3f, decaying monotonically -- one sustained rise "
+                         "and fall, i.e. freeze-then-jump; a swing, not a period)" % (lag, v))
 
     if not problems:
         problems.append("ok")
