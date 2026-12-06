@@ -65,6 +65,24 @@ class WorkflowTest(unittest.TestCase):
         shot = {'prompt': 'Wide shot', 'motion': 'the river floods the street'}
         self.assertEqual(w.motion_suffix(shot), '; the river floods the street')
 
+    def test_motion_summary_flags_a_cut_but_not_a_push_in(self):
+        """A mean hides the difference between "moves well" and "jumps once".
+
+        Measured 2026-12-07: ep4 shot3 has mean |dY| 8.4 yet the model cut from the mother
+        to a tree trunk at interval 34 (80.9 units, 10.4x the median). ep3/ep4 shots peak at
+        1.6-3.6x their median. The stage line must say which one happened.
+        """
+        smooth = [3.0] * 200 + [10.5]
+        cut = [7.74] * 225 + [80.86]
+        still = [0.9] * 100
+        self.assertFalse(w.motion_summary(smooth)['hard_cut'])
+        flagged = w.motion_summary(cut)
+        self.assertTrue(flagged['hard_cut'])
+        self.assertEqual(flagged['peak_at'], 226)
+        self.assertFalse(w.motion_summary(still)['hard_cut'])
+        self.assertIsNone(w.motion_summary([]))
+        self.assertEqual(w.motion_summary(smooth)['mean'], 3.04)
+
     def test_h3_frame_grid(self):
         for sec, expected in ((3.0,124),(5.0,141),(8.0,209),(20.0,362)):
             self.assertEqual(w.h3_frames(sec), expected, sec)

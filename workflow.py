@@ -547,6 +547,30 @@ def _still(path, img, wav, seconds):
     return path
 
 
+def motion_summary(deltas, cut_ratio=6.0, cut_floor=40.0):
+    """Summarise per-interval luma deltas: mean, median, and whether one is a hard cut.
+
+    Two different failures look alike in a mean: a shot that barely moves (everything ~1
+    unit) and a shot that moves well but jumps once (a cut to another scene). The eye sees
+    the second as "the shot broke", so report the largest interval beside the mean and call
+    out an outlier when it is both far above the median and visible on its own.
+
+    Thresholds come from measured clips: ep3/ep4 shots peak at 1.6-3.6x their median (camera
+    and subject motion), while ep4 shot3 peaks at 10.4x/80.9 units -- the model cutting from
+    the mother to a tree trunk mid-shot (2026-12-07). 6x and 40/255 sit between the two.
+    """
+    if not deltas:
+        return None
+    ordered = sorted(deltas)
+    n = len(ordered)
+    median = ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+    peak = max(deltas)
+    at = deltas.index(peak) + 1
+    return {'mean': round(sum(deltas) / n, 2), 'median': round(median, 2),
+            'peak': round(peak, 2), 'peak_at': at,
+            'hard_cut': bool(median > 0 and peak > cut_ratio * median and peak > cut_floor)}
+
+
 def clip_motion(path):
     """Mean per-frame luma delta of a clip in 0-255 units; None when it cannot be measured.
 
@@ -556,6 +580,12 @@ def clip_motion(path):
     that on 2026-12-07). Measuring per shot keeps it visible in the job stage instead of
     being discovered after a two-hour episode.
     """
+    summary = clip_stats(path)
+    return None if summary is None else summary['mean']
+
+
+def clip_stats(path):
+    """motion_summary() of a clip, or None when the clip cannot be decoded."""
     try:
         import numpy as np
     except Exception:
@@ -567,7 +597,8 @@ def clip_motion(path):
                            capture_output=True, check=True, timeout=300).stdout
         fr=np.frombuffer(raw, dtype=np.uint8).reshape(-1, 192, 128).astype(np.int16)
         if len(fr) < 2: return None
-        return round(float(np.abs(np.diff(fr, axis=0)).mean()), 2)
+        deltas=[float(x) for x in np.abs(np.diff(fr, axis=0)).mean(axis=(1, 2))]
+        return motion_summary(deltas)
     except Exception:
         return None
 
@@ -671,10 +702,14 @@ def episode(folder, shots, provider, report):
                         tmp=raw.with_suffix('.partial.mp4')
                         tmp.write_bytes(h3_video(shot, img.read_bytes(), sec))
                         tmp.replace(raw)
-                        motion=clip_motion(raw)
-                        if motion is not None:
-                            report(done, total, f'shot{i+1}:dY={motion:g}'
-                                   + (' (near-static)' if motion < 1.5 else ''))
+                        stats=clip_stats(raw)
+                        if stats is not None:
+                            note=f'shot{i+1}:dY={stats["mean"]:g}'
+                            if stats['hard_cut']:
+                                note+=f' (hard-cut@{stats["peak_at"]} {stats["peak"]:g} vs median {stats["median"]:g})'
+                            elif stats['mean'] < 1.5:
+                                note+=' (near-static)'
+                            report(done, total, note)
                 except Exception as e:
                     if not fallback:
                         raise ValueError(f'镜头{i+1} H3 生成失败（未启用 H3_FALLBACK，不降级静帧）: {str(e)[:120]}') from e
