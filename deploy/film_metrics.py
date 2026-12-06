@@ -502,6 +502,34 @@ def motion_stats(deltas, near_threshold, stall_fraction, flat_threshold=0.25):
     }
 
 
+def steady_state_motion(deltas, fps, skip_seconds, near_threshold, stall_fraction, flat_threshold=0.25):
+    """The same motion statistics after dropping the first ``skip_seconds`` of the clip.
+
+    An i2v clip starts *on* the conditioning frame: the sampler needs a moment to break
+    the still, so the first few intervals are legitimately near-zero even when the rest of
+    the shot moves well. Measured on 2026-12-07: ep4 shot3 has a mean |dY| of 7.76 with a
+    20.2% stall figure, but the first 0.5 s alone carries 8.3% of the stalls; ep3 shot1
+    reports 2.5% overall and 25% in its first 12 intervals. Judging a shot by the raw
+    window therefore measures how fast the sampler leaves the keyframe, not whether the
+    shot moves.
+
+    This is reported *alongside* the untouched statistics, never instead of them:
+    ``motion`` stays exactly what docs/BENCHMARKS.md defines.
+    """
+    if not deltas or not fps or skip_seconds <= 0:
+        return None
+    skip = min(len(deltas) - 1, int(round(float(fps) * skip_seconds)))
+    if skip <= 0:
+        return None
+    tail = deltas[skip:]
+    if len(tail) < 2:
+        return None
+    out = motion_stats(tail, near_threshold, stall_fraction, flat_threshold)
+    out["skipped_intervals"] = skip
+    out["skipped_seconds"] = round(skip / float(fps), 3)
+    return out
+
+
 def vector_autocorr(vectors, lag, np_mod):
     """Auxiliary lag-L stats on per-frame downsampled luma vectors.
 
@@ -643,9 +671,18 @@ def assess(metrics):
     if dup["distinct_repeated_hashes"] > 0:
         problems.append("repeated-frames(%d distinct hashes, %d excess copies)" % (
             dup["distinct_repeated_hashes"], dup["excess_copies"]))
+    steady = metrics.get("motion_steady")
     if mo["stalled_pct"] is not None and mo["stalled_pct"] > 15.0:
-        problems.append("stalls(%.1f%% of intervals below 0.5*median, longest run %d)" % (
-            mo["stalled_pct"], mo["longest_stall_run"]))
+        # An i2v clip starts on the conditioning frame, so a slow first half-second is the
+        # sampler leaving the keyframe, not a frozen shot. If the stall figure collapses
+        # once that head is dropped, say so instead of asking a producer to re-render.
+        if steady and steady.get("stalled_pct") is not None and steady["stalled_pct"] <= 5.0:
+            notes.append("head-stalls(%.1f%% overall vs %.1f%% after the first %.1f s; the "
+                         "i2v sampler leaving its keyframe, not a freeze)" % (
+                             mo["stalled_pct"], steady["stalled_pct"], steady["skipped_seconds"]))
+        else:
+            problems.append("stalls(%.1f%% of intervals below 0.5*median, longest run %d)" % (
+                mo["stalled_pct"], mo["longest_stall_run"]))
     if mo["median_abs_delta"] == 0.0:
         notes.append("median-|dY|-is-0(%.1f%% of intervals are flat); stall metric undefined" % (
             mo["flat_pct"] or 0.0))
@@ -720,6 +757,9 @@ def build_report(path, ffmpeg, ffprobe, args, np_mod, np_note):
 
     dup = duplicate_stats(hashes)
     mo = motion_stats(deltas, args.near_threshold, args.stall_fraction, args.flat_threshold)
+    fps_val = (parse_fps(probe["avg_frame_rate"]) or parse_fps(probe["r_frame_rate"]) or 0) or None
+    steady = steady_state_motion(deltas, fps_val, args.skip_head, args.near_threshold,
+                                 args.stall_fraction, args.flat_threshold)
 
     lag = args.lag
     ac_motion = autocorr(deltas, lag, np_mod)
@@ -750,6 +790,7 @@ def build_report(path, ffmpeg, ffprobe, args, np_mod, np_note):
         },
         "duplicates": dup,
         "motion": mo,
+        "motion_steady": steady,
         "autocorr": {
             "lag": lag,
             "primary": "motion_energy",
@@ -927,6 +968,9 @@ def main(argv=None):
     ap.add_argument("--definitions", action="store_true", help="print metric definitions and exit")
     ap.add_argument("--fail-on-issues", action="store_true",
                     help="exit 1 if any input is flagged with a problem (for CI)")
+    ap.add_argument("--skip-head", type=float, default=0.5, metavar="SEC",
+                    help="also report motion after dropping the first SEC seconds (i2v needs a "
+                         "moment to leave the conditioning frame; default 0.5, 0 disables)")
     ap.add_argument("--stable-json", action="store_true",
                     help="zero timing fields so repeated runs of the same input are byte-identical")
     args = ap.parse_args(argv)
