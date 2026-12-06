@@ -478,3 +478,31 @@ PY'
 早期只有 `condition.png`，中期出现 `video.mp4` 即完成；网关侧 `stage` 会带 `dY=`，回落产物会写成
 `complete:h3-fallback`（默认不启用）。
 
+
+---
+
+## 11. 2026-12-07 会话交接快照
+
+这一天的状态，给下一位接手的人：
+
+- **已发布**：ep3（`episode-ep3-motion2.mp4`，40.7 s，近重复 0.5% / 停顿 2.2%）、
+  ep4（`episode-ep4-d5fc457c.mp4`，37.1 s，0 重复哈希 / 近重复 4.5% / 停顿 10.9%，`flags: ok`）。
+  都在 `/opt/novel-video-gateway/public/pilot/`，`/novel/pilot` 页面可看。
+  注意该白名单只放行 `pilot/*.png|mp4`，`pilot/manifest.json` 是 404 —— 这是设计如此，不是坏了。
+- **队列**：ep5 running（shot3），ep6–ep11 queued。`3c630b1eed1f1c0a18937839` 是三途志的
+  workspace，`books.chapters` 是 379 章的 JSON 列表 —— **`episode` 是集号，不是章节号**，
+  目前推进到集 11，离全书还远；一次 `novel_advance` 只做一集。
+- **ep6/ep7 的三条提示词已改写**：原来是 `naked young scholar`（原文并没有这个要求），改成
+  `a loose robe hanging open over his undershirt` / `in a loose robe`。ep9–ep11 的
+  `bare-chested`（睡袍半脱打斗）保留。
+- **GPU 磁盘**：根分区 19 GB 可用（起始 16 GB）。清出的是 `/var/log/pcp/pmlogger` 两天前的归档
+  （2.4 GB，含已退役的 `MiWiFi-CR8806-srv` 120 MB/份）和停用两周以上的容器日志（164 MB）。
+  **镜像层没有可回收空间**：`docker system df` 的 34 GB 是共享层重复计数，删了 9 个无引用标签只多出 28 MB。
+- **产物拷贝器**：`/root/watch_queue.sh`（`nohup` 起的 PID，每 60 s 扫一遍 queue.sqlite，
+  把未完成集的 `shot*/h3raw*/frame*/episode-*` 拷到 `/root/novel-films/ep<num>-<job前8>/`）。
+  成片瞬间 sweep 会删中间产物，没有这个拷贝器就等于没有证据。它跑到队列排空为止。
+- **`film_metrics.py` 三个新的判定**（都已上线并带单测，`python3 -m unittest tests.test_film_metrics`）：
+  `mid-freeze(a-b, n intervals)` 报中段连续冻结；`--skip-head 0.5` 区分 i2v 起手；
+  `period-*` 只在同奇偶邻居之上的局部极大时出现，单调衰减改报 `slow-swing`。
+- **一条经验**：ep4 的成片均值（mean |ΔY| 6.65）看起来比 ep3 高，但 shot3 有一次 11.9× 的硬切、
+  shot4 有 1.3 s 冻结 —— **均值会掩盖坏镜头，一定按镜头看**（§6）。
