@@ -163,6 +163,35 @@ H3 只认画面，不认剧情。四条提示词各自动笔时容易犯三个�
 **旁白与画面不必逐字对应，但必须同一件事**。旁白在讲"人比妖可怕"，画面就给他手上沾血的细节，
 而不是无关的地图。
 
+### 3.2.3 未成年与裸露：图像模型不会拦，但成片不能发
+
+2026-12-07 实测：把 `a naked young scholar` 放进 2×2 storyboard 提示词，`gpt-image-2` 照样
+在 38 秒内出图（`OK images 4`），**不会**报错或拒答。所以「安全过滤会挡住」这个假设不成立 ——
+裸体真的会被画出来，然后被 H3 一动起来，最后进成片。这类问题只能在**排队前**用文字检查。
+
+排队一批之前扫一遍：
+
+```sh
+python3 /tmp/scanprompts.py   # 对 queued/running 的每个 shot 跑 naked|nude|topless|undress|bare-chested
+```
+
+2026-12-07 全队列扫出 8 处，分两类处理：
+
+- **改写（3 处，成本 0.8 h）**：ep6 shot3/shot4、ep7 shot1 都写了 `naked young scholar`。原文只说
+  「那人关好门，确认没人发现」，没有裸体要求 —— 改写成 `a loose robe hanging open over his
+  undershirt` / `in a loose robe` 即可，画面、剧情、旁白都不受影响。
+- **保留（5 处）**：ep9/ep10/ep11 的 `bare-chested ... robe half off` 是「半夜打斗、睡袍半脱」，
+  是剧情里的战斗状态，不是色情。**判断标准是旁白在演什么，不是 grep 到哪个词**。
+
+改写排队中 job 的提示词（job 必须是 `queued`，`running` 改了不生效）：
+
+```sh
+python3 /tmp/rewrite.py 6 /tmp/ep6.json    # {"3": "new prompt", "4": "..."}
+```
+
+它先备份 `queue.sqlite.bak-<时间戳>`，再只改指定 shot 的 `prompt`，旁白/帧数/其他镜头不动；
+对非 `queued` 的 job 直接拒绝。当前线上还在跑的 ep5 是 `running`，不要对它用这个脚本。
+
 ### 3.3 排队
 
 ```sh
