@@ -1,0 +1,265 @@
+# 运行手册：一本小说 → 成片（tela-rocm + novel-video-gateway）
+
+> 目标：在天津 DCU 上用 tela-rocm 跑 MiniMax-H3 图生视频，由 182 上的网关把整本小说切成集、
+> 出分镜提示、配音、逐镜头 H3、拼接成片。**增量可续、按需加载、失败可原地重试**。
+> 模型不读全文，只写四条英文画面提示 + 调一个工具。
+
+主机地址一律走环境变量，本文不写死任何内网 IP：
+
+```sh
+export GATEWAY_HOST=127.0.0.1          # 网关机（本机自查用 loopback）
+export NOVEL_PORT=18461                # /etc/novel-video.env 的 NOVEL_PORT
+export TELA_BASE=http://127.0.0.1:8032 # /etc/novel-video.env 的默认值
+export DCU_HOST=tianjin                # ssh 别名
+export NOVEL_DATA=/var/lib/novel-video-gateway   # 服务里的 StateDirectory
+export WORKSPACE=<24 位 workspace id>
+```
+
+---
+
+## 1. 拓扑与端口：两个 8032，别混
+
+| 层 | 监听 | 是什么 | 直连要带什么 |
+|---|---|---|---|
+| DCU 容器 `mmh3` 内 | `0.0.0.0:8032` | `uvicorn tela_rocm.server:app`，由 `tela-rocm.service` 用 `docker exec` 拉起 | 无鉴权 |
+| DCU 宿主机 | `0.0.0.0:8032` | `/opt/mmh3/mmh3d.py`：ComfyUI 的鉴权网关 + 按需启停容器 + OpenAI 兼容入口 | `Bearer $MMH3_API_KEYS`，否则 `/health` 就是 401 |
+| 182 | `127.0.0.1:8032` | `tela-tunnel.service`：`ssh -N -L 127.0.0.1:8032:<容器 bridge>:8032` | 无鉴权，绕开 mmh3d |
+
+- **182 上的 `127.0.0.1:8032` 是 tela，不是 mmh3d。** 要 `Bearer` 的那种是宿主机上的 8032。
+- 网关服务：`novel-video.service` → `127.0.0.1:$NOVEL_PORT`，配置唯一真源 `/etc/novel-video.env`。
+- 对外：`https://cf.lyokm.cn/novel`（canvas-proxy 挂 `/novel`）、`https://comfyui.lyokm.cn`（ComfyUI 8031）。
+- GPU 出片目录 `/mmh3/out/tela/<jobid>/`；网关产物 `$NOVEL_DATA/<workspace>/<集>/<provider>/`。
+
+`tela-rocm.service` 的两个细节决定了重启是否干净：`ExecStartPre`/`ExecStop` 都
+`pkill -f "python -m uvicorn tela_rocm"`，且 `KillMode=process`（只杀 `docker exec` 客户端，
+不连带杀容器）。少了这两条，stop 会留下孤儿进程占着 8032，之后每次 restart 都
+`address already in use`，只能手工进容器 kill。
+
+---
+
+## 2. 前置检查（每次推进之前）
+
+```sh
+# 1) tela 活着吗；busy 才是真的"有活"，idle_seconds 只是最近一次请求的时间
+curl -sS "$TELA_BASE/health"            # {"ok":true,"loaded":true,"idle_seconds":..,"queued":0,"running":0,"busy":false,"jobs":N}
+
+# 2) 网关活着吗
+curl -fsS -o /dev/null -w '%{http_code}\n' "http://$GATEWAY_HOST:$NOVEL_PORT/"
+
+# 3) 网关日志（服务名是 novel-video，不是 sub2api）
+ssh "$GATEWAY_HOST" 'journalctl -u novel-video -n 50 --no-pager'
+
+# 4) GPU 侧容器；mmh3 是 restart=no 的，被 mmh3d 停掉后要人工 docker start
+ssh "$DCU_HOST" 'docker ps -a --filter name=mmh3 --format "{{.Names}} {{.Status}}"'
+
+# 5) 磁盘：根分区写满 = 渲染中途写盘失败
+ssh "$DCU_HOST" 'df -h /'
+```
+
+`/health` 的 `busy` 字段（`queued>0 or running>0`）是给外层 supervisor 用的：一次渲染可以
+35 分钟没有任何 HTTP 流量（调用方 5 秒轮询一次，而轮询会随隧道断开），所以「最近没有请求」
+绝不能被当成「没在干活」。mmh3d 曾经就按 20 分钟 idle 把正在解码的容器停了。
+
+---
+
+## 3. 推进一集的完整流程
+
+### 3.1 看清这一集的四个镜头（不要抄原文）
+
+```sh
+curl -sS -X POST "http://$GATEWAY_HOST:$NOVEL_PORT/call" \
+  -H 'content-type: application/json' \
+  -d "{\"name\":\"novel_shots\",\"arguments\":{\"workspace\":\"$WORKSPACE\",\"episode\":4}}"
+```
+
+`storyboard()` 是**等距抽句**（`j = i*(len-1)//3`），必然抽到过场废话。它返回的 `scene` 只用来
+判断「这一段在讲什么」，**不要**直接喂给模型生成提示词，更不要喂原文。
+
+### 3.2 写四条英文画面提示
+
+每条 40–90 词，中文场景用英文写：景别 + 主体 + 动作 + 环境 + 光线 + 时代服装 + 同一人物外观一致；
+结尾统一 `cinematic film still, no text`。**每条必须有一个明确的运动动词**（push in / pan /
+turns / runs / lifts / drifts）——这是「画面动不动」的唯一决定因素：
+
+| 后缀 | mean \|ΔY\| | 近重复 |
+|---|---:|---:|
+| `subtle natural motion, slow camera push-in` | 2.92 | 35.8% |
+| `strong clear motion, camera pushes in and pans` | 8.07 | 0.8% |
+
+同首帧、同 seed 4242、同 124 帧，只有措辞不同。所以：
+- 广角/中景/动作 → `MOTION_STRONG`（默认）
+- 只有「确实该几乎不动」的近景/肖像 → `MOTION_STILL`（仍带一个具体动作，避免冻住）
+- 单个镜头可以覆盖：shot 里写 `"motion": "the river floods the street"`，原样拼在提示词后。
+
+### 3.3 排队
+
+```sh
+curl -sS -X POST "http://$GATEWAY_HOST:$NOVEL_PORT/call" \
+  -H 'content-type: application/json' \
+  --data-binary @adv4.json
+# -> {"job":"<24 位 job id>","workspace":"..."}
+```
+
+`adv4.json`：
+
+```json
+{"name":"novel_advance","arguments":{
+  "workspace":"<workspace>","episode":4,"provider":"local",
+  "prompts":["...","...","...","..."],
+  "variant":"motion2"}}
+```
+
+- `provider`：`local`（本地生图）或 `gpt`（gpt-image-2 一张 2×2 联系表裁四格）。
+- `variant`：换 seed。**同一个 prompts 想强制重渲**才用它；它会连帧图一起重做。
+- 已完成的集**不要**为了「看状态」而 advance —— `GET /workspaces/<id>` 才是查询。
+
+### 3.4 轮询进度（客户端做，不要让模型循环）
+
+```sh
+curl -sS "http://$GATEWAY_HOST:$NOVEL_PORT/workspaces/$WORKSPACE" |
+  python3 -c 'import json,sys;d=json.load(sys.stdin);print([(j["id"][:8],j["num"],j["state"],j["stage"],j["done"],j["total"],j["error"]) for j in d["jobs"][:4]])'
+```
+
+`stage` 的语义：
+- `frame{i}` / `voice{i}` / `shot{i}` —— 第 i 个镜头在做什么
+- `shot{i}:dY=4.7` —— 该镜头渲完，顺便报了实测运动能量；`(near-static)` 说明 < 1.5，提示词太软
+- `complete:h3` 全动态；`complete:h3-fallback` 含静帧（服务端显式开了 `H3_FALLBACK=1`）；
+  `complete` 纯幻灯片
+- `failed` + `error`：整集失败，中间产物全在，可原地重试
+
+成片：`GET /jobs/<job id>/video`（服务端缓存，**不是归档**）。
+
+---
+
+## 4. 增量与缓存语义（最重要的一节）
+
+每个产物文件名 = 其输入列表的 sha256 前 24 位。所以「改了什么」直接决定「重算什么」：
+
+| 产物 | 缓存键包含 | 改了这些会重算 |
+|---|---|---|
+| `frame{i}-*.png` | `COMFY_MODEL`（或 `IMAGE_MODEL`）+ `LOCAL_STYLE` + `LOCAL_NEGATIVE` + 提示词 | 换模型/风格/提示词 |
+| `voice{i}-*.wav` | 旁白文本 + 音色 profile | 改台词/音色 |
+| `h3raw{i}-*.mp4` | 首帧名、seed、backend、`H3_RENDER_TAG`、`H3_MODEL`、`H3_STEPS`、**帧数**、完整提示词（含 motion 后缀） | 上述任一项 |
+| `shot{i}-*.mp4` | 首帧名、配音名、秒数、backend、`H3_RENDER_TAG`、`H3_MODEL`、`H3_STEPS`、提示词 | 上述任一项，或换配音 |
+| `episode-*.mp4` | 所有 shot 名 | 任一 shot 变了 |
+
+两个关键细节：
+
+1. **`seconds` 只通过帧数进入 raw 键**（`h3_frames()` 的 17k+5 网格）。5.0 s 和 5.2 s 旁白都
+   要 141 帧 → 复用同一份 raw，只重做 fit。只换配音不会白烧 35 分钟 DCU 时间。
+2. **`H3_RENDER_TAG` 是「解码路径变了」的唯一开关**，同时进本地段键和 tela 的服务端 job id。
+   改了解码/采样路径就 bump 它（`tiled-vae-1` → `tiled-vae-2`），否则老集会复用旧段。
+   注意这是**全局**开关：bump 之后所有未完成的集会重渲。要只重做一集，用 `variant`。
+
+历史坑（已修，2026-12-07）：raw 键曾经写成 `digest(recipe[:-4])` —— 对段键列表的负切片。
+段键一加提示词，切片范围就悄悄缩了，raw 键不再覆盖 render_tag/model/steps/prompt，
+bump tag 只是把旧片段重新 fit 一遍。现在由 `h3_raw_recipe()` 显式列字段。
+
+---
+
+## 5. 失败与重试
+
+**严格模式**（生产配置 `H3_BACKEND=tela` + `H3_BACKEND_STRICT=1`）：tela 不可用、提交失败、
+渲染报错、轮询超时、下载失败 —— 一律**整集 failed**，绝不静默回落 ComfyUI（那要 14–15 分钟/镜头，
+而且会让「成片到底是不是 H3」无法判断）。帧/配音/`h3raw` 全部保留。
+
+重试：**原样再 POST 同一个 `advance`**（同 prompts、同 variant、同 provider）。已完成的步骤
+命中缓存直接跳过，中断的那个镜头从 `h3raw` 续，不会重烧 DCU。
+
+为什么会自动续：
+- 网关侧 `tela_h3_video` 用内容寻址 id POST；轮询 404（服务进程丢了未完成 job）→ 重提；
+  `URLError`/连接断 → 继续等而不是失败。
+- tela 侧 `submit()`：命中 `done` 返 `cached`，命中 `queued`/`running` 返 `attached`，
+  命中 `error` 返 **`retried`**（重置并重新入队）。最后这条很重要：id 是请求的纯函数，
+  如果 error 态也 attached，那这个 id 会**永久**钉在失败上，只能重启 tela 才能重试。
+- tela 取回 mp4 后立即 `DELETE` 服务端副本（`TELA_CLEANUP=1`），所以网关落盘的 `h3raw*`
+  是唯一拷贝；它必须活到 fit 成功。
+
+**别在渲染中途重启**。真要重启（部署新代码），网关侧安全：重启后 worker 把 `running` 重置为
+`queued`，重新 POST 会 attach 到 tela 上还在跑的那个 job。但**不要同时**重启 tela。
+
+---
+
+## 6. 收片与质检
+
+```sh
+python3 deploy/film_metrics.py "$VIDEO"            # 人读
+python3 deploy/film_metrics.py "$VIDEO" --json-only | jq '.flags, .duplicates, .motion'
+```
+
+三个主指标（**按镜头**判，别只看整片）：
+
+| 指标 | 合格线 | 参考 |
+|---|---|---|
+| `motion.near_duplicate_pct` 近重复（\|dY\|<1.5/255） | ≈ 0% | ep880 旧解码 31.6% |
+| `motion.stalled_pct` 停顿（< 0.5×中位数） | < 5% | ep880 22% |
+| `motion.mean_abs_delta` 平均 \|ΔY\| | ≥ 3（广角雪景这类天然低对比也至少 3） | 当前 124f 参考 5% 停顿 / ac17 0.83 |
+| `duplicates.distinct_repeated_hashes` 跨位置重复 | 0 | ep880 **54** |
+
+**episode 级 `autocorr.motion_energy` 对 4 段拼接不稳定**（每段自己的周期会被拼接打断；实测
+ep2 各段 0.067/−0.104/0.716/0.389，整片 0.153）。整片 AC 只做趋势参考，判据用上表前三项。
+`flags` 里出现 `stalls(...)` / `near-duplicates(...)` 就是没达标。
+
+2026-12-07 实测对照（第 3 集，40.7 s / 977 帧）：
+
+| | 近重复 | 停顿 | mean \|ΔY\| | 重复哈希 |
+|---|---:|---:|---:|---:|
+| 旧提示词（04:05） | 39.3% | 23.9% | 3.23 | 0 |
+| 新 motion2 提示词（05:55） | **0.5%** | **2.2%** | **6.54** | 0 |
+| 每镜头 | shot1 0.0 / shot2 0.0 / shot3 2.1 / shot4 0.7 | ≤3.6% | 3.35 / 10.03 / 8.72 / 3.40 | 0 |
+
+成片只在 `NOVEL_KEEP_DAYS`（默认 7 天）/ `NOVEL_KEEP_VARIANTS`（默认 1）内保留；
+**完集瞬间 sweep 会删掉同目录下所有中间产物**（`h3raw*`、`shot*`、`frame*`、`voice*`）。
+要留证据就在完集前拷出来（一个每 8 秒扫一次、等文件大小稳定的拷贝器就够）。
+
+---
+
+## 7. 显存与磁盘
+
+```sh
+# 真实占用（rocm-smi 在这台机器上不准，按 PCI 汇总 kfd）
+ssh "$DCU_HOST" 'bash -lc "python3 /tmp/kfddev.py"'
+
+# 空闲时清显存；有活会 409 busy
+curl -sS -X POST "$TELA_BASE/v1/unload"
+```
+
+- `POST /v1/unload` 只在**确实空闲**时可用（`busy` 返回 409）。
+- 一个任务死在加载/OOM 时会把块留在 caching allocator 里；tela 的 `unload()` 即使
+  `renderer is None` 也会 `empty_cache()` + `ipc_collect()`，失败任务的异常路径也会调 `unload()`。
+  少了这个，一次 OOM 会留下 ~20 GiB，之后每次渲染都在 10.29 GiB 处 OOM。
+- **10.29 GiB 卡死在 kfd 里时，`unload` 也拿不回来**：只能 `systemctl restart tela-rocm`
+  （会丢服务端 job，但内容寻址的 id 让重提不受影响）。
+- 磁盘：根分区只剩十几 GB 时先清。`docker system df` 看可回收；**只删没有任何容器引用的镜像**
+  （`docker ps -a` 的 `.Image` 集合是白名单，`edge-laya` 75 GB 和 `hy-vllm` 33 GB 都在用）。
+- `TELA_CLEANUP=1` 会在取回后删服务端副本，但失败的 job 目录会留在 `/mmh3/out/tela/`。
+
+---
+
+## 8. 禁止事项
+
+- **不得 stop/restart/recreate** 182 / 252 / 151 上的 `sub2api`；不得动 252 的 `pg-core` / `redis-core`。
+- 不得在 182 上手工 `docker compose` 操作 `sub2api`（会静默回滚到旧 `latest` 镜像）。
+- 不要在渲染中途重启 tela 或 mmh3 容器。
+- LICENSE 保持 Sfumato Source-Available Community 1.0：保留版权头，行为偏差同步进 `MODIFICATIONS.md`。
+- 脚本/文档/测试不硬编码内网 IP，统一从环境变量取；取不到就报错退出。
+- 多会话共存：禁用 `git add -A` / `stash` / `reset --hard` / `clean`，只用 `git commit --only <路径>`。
+
+---
+
+## 9. 故障速查
+
+| 现象 | 先查什么 | 恢复动作 |
+|---|---|---|
+| `/health` 401 | 你连的是 **宿主机** 8032（mmh3d），不是 tela | 带 `Bearer $MMH3_API_KEYS`，或改连 182 的隧道 `127.0.0.1:8032` |
+| `/health` 连不上 / `No route to host` | `docker ps -a --filter name=mmh3` 是否 `Exited (137)` | mmh3 是 `restart=no`：`docker start mmh3`；`tela-rocm.service` 15 s 内自愈 |
+| 每次渲染都在 10.29 GiB 处 OOM | `kfddev.py` 看是否有孤儿占用 | `systemctl restart tela-rocm`；再不行 `POST /v1/unload` |
+| 渲染很久没动静，但日志在 `GET /v1/videos/<id>` | 正常：6 步每步约 5 分钟，最后还有 150+ s 的 tiled VAE 解码 | 等；看 `stage` 的 `shot{i}` |
+| 同一个镜头反复失败 | tela 侧该 id 是否停在 `error` | 现在会自动 `retried`；若没生效，升级 tela 到含该修复的提交 |
+| 成片「画面不动」 | 每镜头 `near_duplicate_pct` / `mean_abs_delta` | 改提示词加运动动词（见 §3.2），用新 `variant` 重推进该集 |
+| 成片有 16 px 棋盘格 | 解码路径是否走了整帧 VAE | 保持 `tiled-vae`（256 px 窗口 + 64 px 交叉淡入）；bump `H3_RENDER_TAG` 重渲 |
+| 段复用旧画面，bump tag 无效 | raw 键是否覆盖 render_tag/模型/步数/提示词 | 升级到含 `h3_raw_recipe()` 的版本（2026-12-07 前有负切片 bug） |
+| 改了提示词但成片没变 | 提示词是否进了段缓存键 | 已进（`prompt_text`）；若仍在跑老代码，重推进会命中旧段 |
+| 磁盘写满、渲染失败 | `df -h /`、`docker system df` | 只删无容器引用的镜像；清 `/mmh3/out/tela` 里失败 job 的残留 |
+| 网关重启后整集从头再来 | 是否跑在内容寻址之前的老版本 | 升级网关；现在重启只 attach |
+| 成片 404 | sweep 过了 `NOVEL_KEEP_DAYS`，或换了 variant 后旧的被清 | 重新 advance（会重渲），或从备份取 |
