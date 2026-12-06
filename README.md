@@ -87,6 +87,19 @@ docker exec -i mmh3 env HIP_VISIBLE_DEVICES=0 python -c \
 systemctl restart tela-rocm        # only when the number is low
 ```
 
+**The motion wording is the difference between "moving" and "a still that flickers".** H3 renders
+what the sentence asks for. One keyframe, seed 4242, 124 frames, same everything else:
+
+| suffix | mean \|dY\| | near-duplicate pairs |
+|---|---:|---:|
+| `subtle natural motion, slow camera push-in` | 2.92 | 35.8% |
+| `strong clear motion, the camera pushes in and pans` | 8.07 | 0.8% |
+
+`motion_suffix()` picks the wording per shot (close-ups hold, everything else moves), and a shot
+may carry `"motion": "..."` to override it. Each clip's own mean |dY| is reported in the job stage
+(`shot2:dY=4.7`), so a too-static prompt is visible while the episode runs, not only at the end.
+A wide landscape under "subtle" reads as a frozen frame even though no two frames are identical.
+
 **A restart must not cost a shot.** `tela_h3_video` posts a content-addressed job, so a retry
 after a dropped connection, or after `systemctl restart novel-video`, attaches to the render in
 progress or downloads a finished one instead of starting over. `H3_RENDER_TAG` travels with the

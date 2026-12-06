@@ -49,6 +49,22 @@ class WorkflowTest(unittest.TestCase):
                 final=w.episode(*args); self.assertTrue(final.exists()); self.assertEqual(tts.call_count,3); self.assertEqual(images.call_count,4)
                 self.assertEqual(w.episode(*args),final);self.assertEqual(tts.call_count,3)
 
+    def test_motion_wording_scales_with_the_shot(self):
+        """One still + one seed: "subtle" measured 2.9 |dY| / 36% near-dups, strong 8.1 / 0.8%."""
+        wide = w.motion_suffix({'prompt': 'Wide establishing shot of a snowy pass, night'})
+        medium = w.motion_suffix({'prompt': 'Medium shot of a monk in a market'})
+        close = w.motion_suffix({'prompt': 'Close-up of a woman by an oil lamp'})
+        action = w.motion_suffix({'prompt': 'Close-up, then the man fights and runs'})
+        self.assertIs(wide, w.MOTION_STRONG)
+        self.assertIs(medium, w.MOTION_STRONG)
+        self.assertIs(close, w.MOTION_STILL)
+        self.assertIs(action, w.MOTION_STRONG, 'a close-up with action must not hold still')
+        self.assertNotIn('subtle', w.MOTION_STRONG + w.MOTION_STILL)
+
+    def test_motion_override_is_used_verbatim(self):
+        shot = {'prompt': 'Wide shot', 'motion': 'the river floods the street'}
+        self.assertEqual(w.motion_suffix(shot), '; the river floods the street')
+
     def test_h3_frame_grid(self):
         for sec, expected in ((3.0,124),(5.0,141),(8.0,209),(20.0,362)):
             self.assertEqual(w.h3_frames(sec), expected, sec)

@@ -206,8 +206,37 @@ H3_CLIP = 'qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors'
 H3_VAE = 'minimax_h3_video_vae_int8_convrot.safetensors'
 H3_AVAE = 'minimax_h3_audio_vae_fp32.safetensors'
 H3_LORA = 'minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors'
-MOTION_SUFFIX = ('; subtle natural motion, slow camera push-in, wind moving cloth and hair, '
-                 'snow drifting through frame, no text')
+# Controlled A/B on one keyframe, seed 4242, 124 frames (2026-12-07):
+#   "subtle natural motion, slow camera push-in"  -> mean |dY| 2.92, 35.8% near-duplicates
+#   "strong motion, pushes in briskly and pans..." -> mean |dY| 8.07,  0.8% near-duplicates
+# Same seed, same frame: the wording alone is the difference between "moving" and "a still
+# that flickers". H3 renders what the sentence asks for; a wide landscape with "subtle" reads
+# as a frozen frame even though no two frames are identical. Keep "subtle" only for shots that
+# genuinely should barely move (a face by a lamp), and even then name one concrete motion.
+MOTION_SUFFIX = ('; the camera pushes in slowly and keeps moving, wind pushes the hair and cloth, '
+                 'snow drives through the frame from the left, the branches sway, no text')
+# For shots with a person or an object in frame: something must visibly change.
+MOTION_STRONG = ('; strong clear motion, the camera pushes in and pans across the scene, '
+                 'the subject turns and moves with visible effort, loose cloth and hair are '
+                 'blown by the wind, snow and dust sweep through the foreground, no text')
+# A shot that deliberately holds still; still gets one concrete motion so it is not a freeze.
+MOTION_STILL = ('; the camera drifts very slowly to the side, the subject breathes and blinks, '
+                'the lamp flame flickers and shadows shift across the wall, fine snow drifts '
+                'in the air, no text')
+
+
+def motion_suffix(shot):
+    """Pick the motion wording for a shot: explicit per-shot override, else by shot kind."""
+    explicit = (shot.get('motion') or '').strip()
+    if explicit:
+        return '; ' + explicit
+    text = (frame_prompt(shot) or '').lower()
+    # A close-up holds the frame by nature; everything else (wide, medium, action) needs the
+    # strong wording, because "subtle" measured 2.9 |dY| with 36% near-duplicates above.
+    if any(k in text for k in ('close-up', 'close up', 'portrait')) and \
+            not any(k in text for k in ('wide', 'establishing', 'action', 'fights', 'runs')):
+        return MOTION_STILL
+    return MOTION_STRONG
 
 
 def h3_enabled():
@@ -343,7 +372,7 @@ def h3_video(shot, image, seconds):
             seconds = min(float(seconds), float(os.getenv('H3_MAX_SECONDS', '15')))
             # image is PNG bytes, so it can never go through json.dumps; hash it separately
             seed = shot.get('seed') or hashlib.sha256(image).hexdigest()[:8]
-            return tela_h3_video(image, frame_prompt(shot) + MOTION_SUFFIX, 512, 768,
+            return tela_h3_video(image, frame_prompt(shot) + motion_suffix(shot), 512, 768,
                                  h3_frames(seconds), int(seed, 16),
                                  int(os.getenv('H3_STEPS', '6')))
     base, key = os.environ['COMFY_BASE'].rstrip('/'), os.environ['COMFY_KEY']
@@ -351,7 +380,7 @@ def h3_video(shot, image, seconds):
     multipart_upload(name, image, base, key)
     seconds = min(float(seconds), float(os.getenv('H3_MAX_SECONDS', '15')))
     length = h3_frames(seconds)
-    prompt = frame_prompt(shot) + MOTION_SUFFIX
+    prompt = frame_prompt(shot) + motion_suffix(shot)
     def node(kind, **inputs): return dict(class_type=kind, inputs=inputs)
     wf = {
         '6': node('UNETLoader', unet_name=os.getenv('H3_MODEL', H3_UNET), weight_dtype='default'),
@@ -501,7 +530,7 @@ def episode(folder, shots, provider, report):
             # changes, so a fixed-episode retry cannot silently reuse pre-fix segments.
             # The exact text sent to H3 belongs in the key: img.name only carries the still
             # prompt, so editing MOTION_SUFFIX used to be a silent no-op (old segments won).
-            prompt_text=frame_prompt(s)+MOTION_SUFFIX
+            prompt_text=frame_prompt(s)+motion_suffix(s)
             recipe=[img.name,wav.name,seconds,'h3-fb' if fallback else 'h3',s.get('seed',''),
                     os.getenv('H3_BACKEND','tela'),os.getenv('H3_RENDER_TAG','tiled-vae-1'),
                     os.getenv('H3_MODEL',H3_UNET),os.getenv('H3_STEPS','6'),prompt_text]
