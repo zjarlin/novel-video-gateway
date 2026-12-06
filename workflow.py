@@ -418,6 +418,31 @@ def _still(path, img, wav, seconds):
     return path
 
 
+def clip_motion(path):
+    """Mean per-frame luma delta of a clip in 0-255 units; None when it cannot be measured.
+
+    H3 happily renders a wide landscape that barely moves: "subtle natural motion" on a
+    snowstorm settles around 1 luma unit per frame after a few seconds, which the eye reads
+    as a frozen frame even though no two frames are identical (ep3 shot 1 measured exactly
+    that on 2026-12-07). Measuring per shot keeps it visible in the job stage instead of
+    being discovered after a two-hour episode.
+    """
+    try:
+        import numpy as np
+    except Exception:
+        return None
+    try:
+        raw=subprocess.run(['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-i',str(path),
+                            '-vf','scale=128:192','-f','rawvideo','-pix_fmt','gray',
+                            '-fps_mode','passthrough','-'],
+                           capture_output=True, check=True, timeout=300).stdout
+        fr=np.frombuffer(raw, dtype=np.uint8).reshape(-1, 192, 128).astype(np.int16)
+        if len(fr) < 2: return None
+        return round(float(np.abs(np.diff(fr, axis=0)).mean()), 2)
+    except Exception:
+        return None
+
+
 def _fit_clip(path, raw, wav, seconds):
     """H3 原始片段按旁白时长裁/循环到对齐，再换成本地旁白音轨。
 
@@ -490,6 +515,10 @@ def episode(folder, shots, provider, report):
                         tmp=raw.with_suffix('.partial.mp4')
                         tmp.write_bytes(h3_video(shot, img.read_bytes(), sec))
                         tmp.replace(raw)
+                        motion=clip_motion(raw)
+                        if motion is not None:
+                            report(done, total, f'shot{i+1}:dY={motion:g}'
+                                   + (' (near-static)' if motion < 1.5 else ''))
                 except Exception as e:
                     if not fallback:
                         raise ValueError(f'镜头{i+1} H3 生成失败（未启用 H3_FALLBACK，不降级静帧）: {str(e)[:120]}') from e
