@@ -17,7 +17,7 @@ import film_metrics as fm  # noqa: E402
 
 
 def metrics(mean=5.0, stalled_pct=1.0, near_pct=0.0, ac17=None,
-            scan=None, steady=None, intervals=200):
+            scan=None, steady=None, intervals=200, stall_runs=None):
     mo = {
         "mean_abs_delta": mean, "median_abs_delta": mean * 0.9, "p10": mean * 0.5,
         "p90": mean * 1.5, "near_threshold": 1.5, "near_duplicate_pairs": 0,
@@ -26,6 +26,7 @@ def metrics(mean=5.0, stalled_pct=1.0, near_pct=0.0, ac17=None,
         "intervals": intervals, "longest_stall_run": 1,
         "longest_near_duplicate_run": 0, "flat_threshold": 0.25,
         "flat_intervals": 0, "flat_pct": 0.0, "longest_flat_run": 0,
+        "stall_runs": stall_runs or [],
     }
     return {
         "frames": {"decoded": intervals + 1, "expected_meta": intervals + 1,
@@ -76,6 +77,27 @@ class PeriodTest(unittest.TestCase):
         problems, notes = fm.assess(metrics(ac17=0.82, scan=scan))
         self.assertTrue(any(n.startswith(('period-', 'period-peak')) for n in notes), notes)
         self.assertFalse(any(n.startswith('slow-swing') for n in notes), notes)
+
+
+class MidFreezeTest(unittest.TestCase):
+    def test_a_mid_shot_freeze_is_reported_as_such(self):
+        # ep4 shot4 measured: 32 intervals from 2.33s to 3.67s, all below 0.5x the median.
+        runs = [{"start_interval": 56, "end_interval": 87, "intervals": 32}]
+        problems, notes = fm.assess(metrics(stalled_pct=17.9, stall_runs=runs))
+        self.assertTrue(any(p.startswith('mid-freeze(2.33s-3.67s') for p in problems), problems)
+        # The generic stall line must not double-report the same span.
+        self.assertFalse(any(p.startswith('stalls(') for p in problems), problems)
+
+    def test_a_short_mid_stall_is_not_a_freeze(self):
+        runs = [{"start_interval": 60, "end_interval": 72, "intervals": 13}]  # 0.54 s
+        problems, notes = fm.assess(metrics(stalled_pct=17.9, stall_runs=runs))
+        self.assertFalse(any(p.startswith('mid-freeze') for p in problems), problems)
+
+    def test_stall_runs_finds_contiguous_spans(self):
+        deltas = [5.0] * 56 + [0.4] * 32 + [5.0] * 20
+        runs = fm.stall_runs(deltas, 0.5, 0.25)
+        self.assertEqual(len(runs), 1, runs)
+        self.assertEqual((runs[0]["start_interval"], runs[0]["intervals"]), (56, 32))
 
 
 class HeadStallTest(unittest.TestCase):

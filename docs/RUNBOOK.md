@@ -307,7 +307,19 @@ python3 deploy/film_metrics.py "$VIDEO" --json-only | jq '.flags, .duplicates, .
 
 **episode 级 `autocorr.motion_energy` 对 4 段拼接不稳定**（每段自己的周期会被拼接打断；实测
 ep2 各段 0.067/−0.104/0.716/0.389，整片 0.153）。整片 AC 只做趋势参考，判据用上表前三项。
-`flags` 里出现 `stalls(...)` / `near-duplicates(...)` 就是没达标。
+`flags` 里出现 `stalls(...)` / `near-duplicates(...)` / `mid-freeze(...)` 就是没达标。
+
+**`mid-freeze(...)` 是 2026-12-07 加的，专治「停顿百分比看不出是哪一种」**：如果一段连续
+停顿从镜头 0.5 s 之后开始、且持续 ≥1 s，就直接报成
+`mid-freeze(2.42s-3.75s, 32 intervals ...)` —— 这是观众能看到的「卡住再跳」，不是慢动作。
+开头的停顿仍然走 `--skip-head` 的 `head-stalls` note；两者不会对同一段重复报警。
+JSON 里对应 `motion.stall_runs`（以及 `motion_steady.stall_runs`），是 `{start_interval,
+end_interval, intervals}` 的列表，最长在前。用它代替以前现写的 ps 脚本：
+
+```sh
+python3 deploy/film_metrics.py "$VIDEO" --json-only | jq '.motion.stall_runs'
+```
+
 
 2026-12-07 实测对照（第 3 集，40.7 s / 977 帧）：
 

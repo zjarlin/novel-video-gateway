@@ -502,6 +502,40 @@ def motion_stats(deltas, near_threshold, stall_fraction, flat_threshold=0.25):
     }
 
 
+def stall_runs(deltas, stall_fraction, flat_threshold, limit=5, min_run=1):
+    """Contiguous spans of intervals below ``stall_fraction`` x median, longest first.
+
+    A stall *percentage* cannot distinguish "the sampler took half a second to leave the
+    conditioning frame" from "the shot froze for 1.3 s at 2.3 s". Measured on ep4: shot3's
+    42 stalls include one 23-interval run at 0.42-1.38 s and shot4's 32 stalls are a single
+    run at 2.33-3.67 s -- the second one is a visible freeze, the first is the i2v head.
+    Reporting the spans makes that difference readable without another script.
+    """
+    if not deltas:
+        return []
+    ordered = sorted(deltas)
+    n = len(ordered)
+    med = ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2.0
+    if med <= 0:
+        return []
+    threshold = float(stall_fraction) * med
+    runs = []
+    i = 0
+    while i < len(deltas):
+        if deltas[i] < threshold:
+            j = i
+            while j + 1 < len(deltas) and deltas[j + 1] < threshold:
+                j += 1
+            if j - i + 1 >= min_run:
+                runs.append({"start_interval": i, "end_interval": j,
+                             "intervals": j - i + 1})
+            i = j + 1
+        else:
+            i += 1
+    runs.sort(key=lambda r: (-r["intervals"], r["start_interval"]))
+    return runs[:limit]
+
+
 def steady_state_motion(deltas, fps, skip_seconds, near_threshold, stall_fraction, flat_threshold=0.25):
     """The same motion statistics after dropping the first ``skip_seconds`` of the clip.
 
@@ -525,6 +559,7 @@ def steady_state_motion(deltas, fps, skip_seconds, near_threshold, stall_fractio
     if len(tail) < 2:
         return None
     out = motion_stats(tail, near_threshold, stall_fraction, flat_threshold)
+    out["stall_runs"] = stall_runs(tail, stall_fraction, flat_threshold)
     out["skipped_intervals"] = skip
     out["skipped_seconds"] = round(skip / float(fps), 3)
     return out
@@ -705,7 +740,22 @@ def assess(metrics):
         problems.append("repeated-frames(%d distinct hashes, %d excess copies)" % (
             dup["distinct_repeated_hashes"], dup["excess_copies"]))
     steady = metrics.get("motion_steady")
-    if mo["stalled_pct"] is not None and mo["stalled_pct"] > 15.0:
+    fps = metrics["frames"].get("fps") or 0
+    mid_freeze = None
+    for run in (mo.get("stall_runs") or []):
+        start_s = run["start_interval"] / float(fps) if fps else 0.0
+        length_s = run["intervals"] / float(fps) if fps else 0.0
+        # A freeze that starts after the i2v head and runs for >= 1 s is something a viewer
+        # sees: ep4 shot4 held 32 intervals from 2.33 s to 3.67 s. The head (first 0.5 s) is
+        # the sampler leaving the conditioning frame and is handled by motion_steady.
+        if start_s >= 0.5 and length_s >= 1.0:
+            mid_freeze = (start_s, start_s + length_s, run["intervals"])
+            break
+    if mid_freeze is not None:
+        problems.append("mid-freeze(%.2fs-%.2fs, %d intervals below %.1fx median; a "
+                        "freeze-then-jump, not slow motion)" % (
+                            mid_freeze[0], mid_freeze[1], mid_freeze[2], mo["stall_fraction"]))
+    if mo["stalled_pct"] is not None and mo["stalled_pct"] > 15.0 and mid_freeze is None:
         # An i2v clip starts on the conditioning frame, so a slow first half-second is the
         # sampler leaving the keyframe, not a frozen shot. If the stall figure collapses
         # once that head is dropped, say so instead of asking a producer to re-render.
@@ -795,6 +845,7 @@ def build_report(path, ffmpeg, ffprobe, args, np_mod, np_note):
 
     dup = duplicate_stats(hashes)
     mo = motion_stats(deltas, args.near_threshold, args.stall_fraction, args.flat_threshold)
+    mo["stall_runs"] = stall_runs(deltas, args.stall_fraction, args.flat_threshold)
     fps_val = (parse_fps(probe["avg_frame_rate"]) or parse_fps(probe["r_frame_rate"]) or 0) or None
     steady = steady_state_motion(deltas, fps_val, args.skip_head, args.near_threshold,
                                  args.stall_fraction, args.flat_threshold)
