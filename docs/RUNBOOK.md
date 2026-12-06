@@ -252,6 +252,14 @@ curl -sS "http://$GATEWAY_HOST:$NOVEL_PORT/workspaces/$WORKSPACE" |
    改了解码/采样路径就 bump 它（`tiled-vae-1` → `tiled-vae-2`），否则老集会复用旧段。
    注意这是**全局**开关：bump 之后所有未完成的集会重渲。要只重做一集，用 `variant`。
 
+3. **分辨率不进 `render_tag`，但进服务端 job id**：`tela_render_tag()` 只拼
+   `H3_RENDER_TAG|H3_UNET|H3_STEPS`（分辨率从 C 端固定 512×768，不是可变量）。tela 侧
+   `content_id()` 把整个请求（prompt/width/height/frames/seed/steps）连同 `render_tag`
+   一起 hash，所以改了帧数或尺寸不会撞上旧 job。**但本地 raw 文件名不含分辨率** ——
+   若哪天真的换了输出尺寸，要同时 bump `H3_RENDER_TAG`，否则本地会复用同名的旧片段。
+   验证方式（2026-12-07 实读代码）：`workflow.py:h3_raw_recipe()` 带 `h3_frames(seconds)`；
+   `server.py:content_id()` 的 hash 输入是 `{"req": req, "render_tag": ..., "recipe": RECIPE}`。
+
 历史坑（已修，2026-12-07）：raw 键曾经写成 `digest(recipe[:-4])` —— 对段键列表的负切片。
 段键一加提示词，切片范围就悄悄缩了，raw 键不再覆盖 render_tag/model/steps/prompt，
 bump tag 只是把旧片段重新 fit 一遍。现在由 `h3_raw_recipe()` 显式列字段。
