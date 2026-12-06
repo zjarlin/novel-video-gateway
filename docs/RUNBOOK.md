@@ -341,9 +341,26 @@ curl -sS -X POST "$TELA_BASE/v1/unload"
   少了这个，一次 OOM 会留下 ~20 GiB，之后每次渲染都在 10.29 GiB 处 OOM。
 - **10.29 GiB 卡死在 kfd 里时，`unload` 也拿不回来**：只能 `systemctl restart tela-rocm`
   （会丢服务端 job，但内容寻址的 id 让重提不受影响）。
-- 磁盘：根分区只剩十几 GB 时先清。`docker system df` 看可回收；**只删没有任何容器引用的镜像**
-  （`docker ps -a` 的 `.Image` 集合是白名单，`edge-laya` 75 GB 和 `hy-vllm` 33 GB 都在用）。
-- `TELA_CLEANUP=1` 会在取回后删服务端副本，但失败的 job 目录会留在 `/mmh3/out/tela/`。
+- `TELA_CLEANUP=1` 会在取回后删服务端副本，但失败的 job 目录会留在 `/mmh3/out/tela/`
+  （16 个目录共 36 MB，不构成压力）。
+- **磁盘（2026-12-07 实测，别再被 `docker system df` 骗）**：它报 `Images 33.94GB
+  reclaimable`，但那只是「共享层 ×4 次」的重复计数 —— 真正没有任何容器引用的镜像只有
+  **~1.0 GB**（9 个 `sub2api-desktop:*` 标签 + `python:3.12-slim`）。删完 `df` 只涨了 28 MB，
+  因为共享层仍被在用的镜像持有。**永远不要 `docker image prune -a`**：`mmh3-comfy`（34.8 GB）、
+  `gpt-sovits`（39.7 GB）、`edge-laya`（75.3 GB）、`hy-vllm`（33.7 GB）都被容器引用，
+  其中 `mmh3` 就是正在跑的 ComfyUI + tela；`docker system df` 把 `mmh3-comfy` 的
+  `33.65 GB SHARED` 算进「可回收」，删了要重拉 35 GB。
+  判断「谁在用」只能用 `docker ps -a --filter ancestor=<id> --format {{.Names}}`，
+  `--no-trunc` 的 `.Image` 是短 ID，前缀匹配容易失手。
+- 真正有效、又安全的两处腾地方（同一天实测）：
+  1. `/var/log/pcp/pmlogger` 的历史归档：`find /var/log/pcp/pmlogger -type f -mtime +2 -delete`
+     → **+2.4 GB**（其中还有 `MiWiFi-CR8806-srv/` 这类别的机器的 120 MB/份归档，早就没用了）。
+     pmlogger 仍在写当前文件，删旧归档不影响它。
+  2. 停了两周以上的容器日志：`docker inspect -f {{.LogPath}} <name>` 然后 `: > 文件`
+     → **+164 MB**（q14b 68 MB / emb 58 MB / hymt-dcu 33 MB）。只截断 `Exited` 的容器；
+     运行中的容器日志（redis 160 MB、q4b 39 MB）不要碰。
+  清理后根分区从 16 GB 可用变成 19 GB；一次 13 秒（~330 帧）i2v 的中间产物约 4–5 MB/镜头，
+  19 GB 对连续数十集是够的，但每十来集还是复看一次 `df -h /`。
 
 ---
 
