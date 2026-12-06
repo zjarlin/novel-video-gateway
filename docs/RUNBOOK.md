@@ -498,7 +498,7 @@ PY'
 - **GPU 磁盘**：根分区 19 GB 可用（起始 16 GB）。清出的是 `/var/log/pcp/pmlogger` 两天前的归档
   （2.4 GB，含已退役的 `MiWiFi-CR8806-srv` 120 MB/份）和停用两周以上的容器日志（164 MB）。
   **镜像层没有可回收空间**：`docker system df` 的 34 GB 是共享层重复计数，删了 9 个无引用标签只多出 28 MB。
-- **产物拷贝器**：`/root/watch_queue.sh`（`nohup` 起的 PID，每 60 s 扫一遍 queue.sqlite，
+- **产物拷贝器**：`deploy/watch_queue.sh`（线上副本 `/root/watch_queue.sh`，`nohup` 起的 PID，每 60 s 扫一遍 queue.sqlite，
   把未完成集的 `shot*/h3raw*/frame*/episode-*` 拷到 `/root/novel-films/ep<num>-<job前8>/`）。
   成片瞬间 sweep 会删中间产物，没有这个拷贝器就等于没有证据。它跑到队列排空为止。
 - **`film_metrics.py` 三个新的判定**（都已上线并带单测，`python3 -m unittest tests.test_film_metrics`）：
