@@ -172,7 +172,7 @@ H3 只认画面，不认剧情。四条提示词各自动笔时容易犯三个�
 排队一批之前扫一遍：
 
 ```sh
-python3 /tmp/scanprompts.py   # 对 queued/running 的每个 shot 跑 naked|nude|topless|undress|bare-chested
+python3 deploy/scan_prompts.py   # 对 queued/running 的每个 shot 跑 naked|nude|topless|undress|bare-chested
 ```
 
 2026-12-07 全队列扫出 8 处，分两类处理：
@@ -186,7 +186,7 @@ python3 /tmp/scanprompts.py   # 对 queued/running 的每个 shot 跑 naked|nude
 改写排队中 job 的提示词（job 必须是 `queued`，`running` 改了不生效）：
 
 ```sh
-python3 /tmp/rewrite.py 6 /tmp/ep6.json    # {"3": "new prompt", "4": "..."}
+python3 deploy/rewrite_prompts.py 6 /tmp/ep6.json    # {"3": "new prompt", "4": "..."}
 ```
 
 它先备份 `queue.sqlite.bak-<时间戳>`，再只改指定 shot 的 `prompt`，旁白/帧数/其他镜头不动；
