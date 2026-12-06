@@ -499,12 +499,15 @@ def episode(folder, shots, provider, report):
             # The backend belongs in the cache key: a tela clip and a ComfyUI clip for the same
             # frame/voice are different renders. H3_RENDER_TAG bumps every time the decode path
             # changes, so a fixed-episode retry cannot silently reuse pre-fix segments.
+            # The exact text sent to H3 belongs in the key: img.name only carries the still
+            # prompt, so editing MOTION_SUFFIX used to be a silent no-op (old segments won).
+            prompt_text=frame_prompt(s)+MOTION_SUFFIX
             recipe=[img.name,wav.name,seconds,'h3-fb' if fallback else 'h3',s.get('seed',''),
                     os.getenv('H3_BACKEND','tela'),os.getenv('H3_RENDER_TAG','tiled-vae-1'),
-                    os.getenv('H3_MODEL',H3_UNET),os.getenv('H3_STEPS','6')]
+                    os.getenv('H3_MODEL',H3_UNET),os.getenv('H3_STEPS','6'),prompt_text]
             # The raw clip has its own key: it must survive a failed fit, and it must not be
             # bound to the segment's name (the fit also depends on the voice timing).
-            raw=folder/(f'h3raw{i+1}-'+digest(recipe[:-2])[:24]+'.mp4')
+            raw=folder/(f'h3raw{i+1}-'+digest(recipe[:-4])[:24]+'.mp4')
 
             def produce_motion(p, img=img, sec=seconds, shot=s, fallback=fallback, raw=raw):
                 # tela deletes its copy as soon as we download (TELA_CLEANUP=1), so the bytes
