@@ -73,6 +73,79 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(seen['frames'], w.h3_frames(5.0))
         self.assertEqual(seen['seed'], int(hashlib.sha256(b'\x89PNG\r\n').hexdigest()[:8], 16))
 
+    def test_tela_render_tag_travels_with_the_request(self):
+        """The server folds the tag into the job id; a mismatch would resurrect old clips."""
+        import json as _json
+        import urllib.request as _ur
+        seen = {}
+
+        class _Resp:
+            def __init__(self, payload): self.payload = payload
+            def read(self): return _json.dumps(self.payload).encode()
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        class _Bytes:
+            def __init__(self, payload): self.payload = payload
+            def read(self): return self.payload
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_urlopen(req, timeout=None):
+            if isinstance(req, _ur.Request):          # the POST
+                seen['body'] = req.data
+                return _Resp({'id': 'j1', 'status': 'queued'})
+            if req.endswith('/j1'):                   # the status poll
+                return _Resp({'status': 'done', 'files': {'video': '/v1/videos/j1/video.mp4'}})
+            return _Bytes(b'MP4')                     # the download
+
+        with patch.object(w.urllib.request, 'urlopen', side_effect=fake_urlopen), \
+             patch.dict('os.environ', {'H3_RENDER_TAG': 'tiled-vae-9', 'TELA_CLEANUP': '0'}, clear=False):
+            w.tela_h3_video(b'\x89PNG', 'p', 512, 768, 124, 1, 6)
+        self.assertIn(b'name="render_tag"', seen['body'])
+        self.assertIn(b'tiled-vae-9', seen['body'])
+
+    def test_tela_lost_job_is_resubmitted(self):
+        """A job that died with the server (unfinished) must be re-posted, not aborted."""
+        import json as _json
+        import urllib.error as _err
+        import urllib.request as _ur
+        calls = {'post': 0, 'get': 0}
+
+        class _Resp:
+            def __init__(self, payload): self.payload = payload
+            def read(self): return _json.dumps(self.payload).encode()
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_urlopen(req, timeout=None):
+            if isinstance(req, _ur.Request) and req.get_method() == 'POST':
+                calls['post'] += 1
+                return _Resp({'id': 'j%d' % calls['post'], 'status': 'queued'})
+            if req.endswith('/j1'):
+                calls['get'] += 1
+                raise _err.HTTPError(req, 404, 'unknown job', {}, None)
+            if req.endswith('/j2'):
+                return _Resp({'status': 'done', 'files': {'video': '/v1/videos/j2/video.mp4'}})
+            return _Resp({'status': 'done', 'files': {'video': '/v1/videos/j2/video.mp4'}})
+
+        # the audio/video download path returns bytes, not JSON: give it its own branch
+        def fake_urlopen2(req, timeout=None):
+            if not isinstance(req, _ur.Request):
+                if req.endswith('/video.mp4'):
+                    class _B:
+                        def read(self): return b'MP4'
+                        def __enter__(self): return self
+                        def __exit__(self, *a): return False
+                    return _B()
+            return fake_urlopen(req, timeout)
+
+        with patch.object(w.urllib.request, 'urlopen', side_effect=fake_urlopen2), \
+             patch.object(w.time, 'sleep', return_value=None), \
+             patch.dict('os.environ', {'TELA_CLEANUP': '0'}, clear=False):
+            self.assertEqual(w.tela_h3_video(b'\x89PNG', 'p', 512, 768, 124, 1, 6), b'MP4')
+        self.assertEqual(calls['post'], 2, 'the lost job must be submitted again')
+
     def test_h3_failure_is_strict_by_default(self):
         wav = tiny_wav()
         with tempfile.TemporaryDirectory() as tmp, patch.object(w,'local_frame',return_value=b'frame'),              patch.object(w,'request',return_value=wav),              patch.object(w,'h3_video',side_effect=ValueError('boom')),              patch.dict('os.environ',{'TTS_BASE':'test','H3_ENABLE':'1'},clear=False):

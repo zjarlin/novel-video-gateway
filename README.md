@@ -87,6 +87,14 @@ docker exec -i mmh3 env HIP_VISIBLE_DEVICES=0 python -c \
 systemctl restart tela-rocm        # only when the number is low
 ```
 
+**A restart must not cost a shot.** `tela_h3_video` posts a content-addressed job, so a retry
+after a dropped connection, or after `systemctl restart novel-video`, attaches to the render in
+progress or downloads a finished one instead of starting over. `H3_RENDER_TAG` travels with the
+request as `render_tag` and is part of the server-side id, so bump it when the decode path
+changes. Verified on 2026-12-07: a 311-frame shot finished on the DCU at 01:41 and the same shot
+was re-rendered from scratch at 01:54 because the gateway had restarted at 01:49 with nothing
+recording the job id.
+
 **QC the finished episode** with `deploy/film_metrics.py` (duplicate-frame hashes, mean |Δy|, lag-17
 autocorrelation). It reproduces the reference numbers in tela-rocm's `docs/BENCHMARKS.md`; run it
 before publishing, since a silent fallback to stills or a stale segment both show up immediately.

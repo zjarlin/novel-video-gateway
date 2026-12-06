@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -261,23 +262,61 @@ def tela_ready(wait=True):
         time.sleep(2)
 
 
+def tela_render_tag():
+    """Everything that changes the pixels of a tela render, without the conditioning image.
+
+    Server and caller must agree on it: tela folds it into the job id, so bumping the tag
+    (or upgrading the decode path) makes the old server-side artefact unreachable instead
+    of being silently reused.
+    """
+    # H3_RENDER_TAG is the single documented knob for "the decode path changed"; it already
+    # gates the local segment cache, so folding it here keeps both sides in step.
+    return '|'.join((os.getenv('H3_RENDER_TAG', 'tiled-vae-1'), str(H3_UNET),
+                     os.getenv('H3_STEPS', '6')))
+
+
 def tela_h3_video(image, prompt, width, height, length, seed, steps):
-    """POST a first-frame i2v job, poll it, return the mp4 bytes."""
+    """POST a first-frame i2v job, poll it, return the mp4 bytes.
+
+    The POST is idempotent on the server (the job id is a hash of the request), which is what
+    makes a retry cheap: if the clip was already rendered, the server answers ``done`` and we
+    only download it; if it is still rendering, it answers ``running`` and we attach to it.
+    Without that, restarting this gateway threw away up to 35 minutes of DCU time per shot --
+    measured on 2026-12-07, when job 0fa0d0bf81764387 finished at 01:41 and the same shot was
+    re-rendered from scratch at 01:54.
+    """
+    render_tag = tela_render_tag()
     boundary = '----tela' + digest([len(image), prompt])[:16]
     body = (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="frame.png"\r\n'
             f'Content-Type: image/png\r\n\r\n').encode() + image + b'\r\n'
     for k, v in (('prompt', prompt), ('width', width), ('height', height),
-                 ('frames', length), ('seed', seed), ('steps', steps)):
+                 ('frames', length), ('seed', seed), ('steps', steps),
+                 ('render_tag', render_tag)):
         body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n').encode()
     body += f'--{boundary}--\r\n'.encode()
     req = urllib.request.Request(TELA_BASE + '/v1/videos/i2v', body,
                                  {'Content-Type': 'multipart/form-data; boundary=' + boundary})
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with urllib.request.urlopen(req, timeout=180) as r:
         job = json.loads(r.read())['id']
     deadline = time.time() + float(os.getenv('TELA_WAIT_SECONDS', '3600'))
     while time.time() < deadline:
-        with urllib.request.urlopen(TELA_BASE + '/v1/videos/' + job, timeout=30) as r:
-            st = json.loads(r.read())
+        try:
+            with urllib.request.urlopen(TELA_BASE + '/v1/videos/' + job, timeout=30) as r:
+                st = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            # The job was lost with the server process (only possible for a job that had not
+            # finished: a finished one is rebuilt from disk). Re-submit rather than abort.
+            with urllib.request.urlopen(req, timeout=180) as r:
+                job = json.loads(r.read())['id']
+            time.sleep(5)
+            continue
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
+            # tela restarts (or the ssh tunnel blips) between polls; the job id still resolves
+            # on the other side, so keep waiting instead of failing a 35-minute render.
+            time.sleep(5)
+            continue
         if st['status'] == 'error':
             raise ValueError('tela 渲染失败：' + str(st.get('error')))
         if st['status'] == 'done':
